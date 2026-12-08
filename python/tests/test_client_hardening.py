@@ -43,6 +43,7 @@ class ScriptedHub:
         self.download_replies = []   # statuses to give before the packet itself
         self.download_body = b"PACKETDATA"
         self.downloads = 0
+        self.quiet = set()           # hub league ids ("016I") that have nothing waiting
         self.app = web.Application()
         self.app.router.add_post("/service/api/v1/auth/token", self.token)
         self.app.router.add_get("/service/api/v1/leagues/{league}/packets", self.listing)
@@ -64,6 +65,8 @@ class ScriptedHub:
     async def listing(self, request):
         if not self.authorized(request):
             return web.json_response({"detail": "expired"}, status=401)
+        if request.match_info["league"] in self.quiet:
+            return web.json_response({"packets": []})
         return web.json_response({"packets": [{"filename": PACKET}]})
 
     async def download(self, request):
@@ -271,11 +274,11 @@ async def test_the_daemon_idles_when_disabled(hub, tmp_path):
 
 @pytest.mark.asyncio
 async def test_replies_written_by_maintenance_go_out_at_once(hub, tmp_path, monkeypatch):
-    config = _config(tmp_path, hub.url, "\n[daemon]\n")
+    config = _with_bre_game(_config(tmp_path, hub.url, "\n[daemon]\n"), tmp_path)
     daemon = daemon_module.NovaDaemon(config)
     reply = tmp_path / "outbound" / "555B0201.002"
 
-    async def maintenance(timeout_per_league, select=None):
+    async def maintenance(timeout_per_league, only=None):
         reply.write_bytes(b"reply")
         return {}
 
@@ -363,6 +366,59 @@ async def test_no_maintenance_on_download_when_every_league_waits(hub, tmp_path,
     assert daemon.stats["packets_downloaded"] > 0
 
 
+def _with_bre_game(config, tmp_path):
+    """Give the BRE league a game_folder, so it runs maintenance"""
+    (tmp_path / "bre").mkdir()
+    Path(config).write_text(Path(config).read_text().replace(
+        "[leagues.BRE.555]\n", f"[leagues.BRE.555]\ngame_folder = \"{tmp_path / 'bre'}\"\n"))
+    return config
+
+
+@pytest.mark.asyncio
+async def test_packets_for_one_league_run_only_that_league(hub, tmp_path, monkeypatch, capsys):
+    # #64: on bbs11 every IB broadcast set off BRE and FE maintenance as well
+    config = _with_bre_game(_with_ib(_config(tmp_path, hub.url), tmp_path), tmp_path)
+    hub.quiet = {"555B"}
+    daemon = daemon_module.NovaDaemon(config)
+    ran = _recording_runs(daemon, monkeypatch)
+
+    await daemon._run_sync()
+    assert ran == ["IB_016"]
+    assert "Packets downloaded for IB_016" in capsys.readouterr().out
+    # BRE_555 did not run, so the schedule still owes it a run
+    assert daemon._last_maintenance is None
+
+    hub.quiet = {"016I"}
+    await daemon._run_sync()
+    assert ran == ["IB_016", "BRE_555"]
+
+
+@pytest.mark.asyncio
+async def test_packets_for_every_league_run_them_all_and_reset_the_schedule(
+        hub, tmp_path, monkeypatch):
+    config = _with_bre_game(_with_ib(_config(tmp_path, hub.url), tmp_path), tmp_path)
+    daemon = daemon_module.NovaDaemon(config)
+    ran = _recording_runs(daemon, monkeypatch)
+
+    await daemon._run_sync()
+    assert sorted(ran) == ["BRE_555", "IB_016"]
+    assert daemon._last_maintenance is not None
+
+
+@pytest.mark.asyncio
+async def test_packets_only_for_a_league_that_waits_run_nothing(hub, tmp_path, monkeypatch, capsys):
+    # The bbs11 case exactly: IB waits for its schedule, and only IB had packets
+    config = _with_bre_game(_with_ib(_config(tmp_path, hub.url), tmp_path,
+                                     league="run_maintenance_on_download = false"), tmp_path)
+    hub.quiet = {"555B"}
+    daemon = daemon_module.NovaDaemon(config)
+    ran = _recording_runs(daemon, monkeypatch)
+
+    await daemon._run_sync()
+    assert ran == []
+    assert "maintenance waits for its schedule" in capsys.readouterr().out
+
+
 def test_run_maintenance_on_download_must_be_true_or_false(tmp_path):
     config = _with_ib(_config(tmp_path, "http://hub"), tmp_path,
                       league='run_maintenance_on_download = "no"')
@@ -373,7 +429,7 @@ def test_run_maintenance_on_download_must_be_true_or_false(tmp_path):
 # -- what maintenance leaves in inbound (#15) -----------------------------------------
 
 def _maintenance_that(takes_in, inbound):
-    async def maintenance(timeout_per_league, select=None):
+    async def maintenance(timeout_per_league, only=None):
         if takes_in:
             for p in inbound.iterdir():
                 if p.name.upper() == PACKET:
@@ -386,7 +442,7 @@ def _maintenance_that(takes_in, inbound):
 @pytest.mark.asyncio
 async def test_a_packet_maintenance_left_in_inbound_is_named_and_counted(
         hub, tmp_path, monkeypatch, capsys):
-    config = _config(tmp_path, hub.url, "\n[daemon]\n")
+    config = _with_bre_game(_config(tmp_path, hub.url, "\n[daemon]\n"), tmp_path)
     inbound = tmp_path / "inbound"
     (inbound / "README.TXT").write_text("not a packet")
     daemon = daemon_module.NovaDaemon(config)
@@ -403,7 +459,7 @@ async def test_a_packet_maintenance_left_in_inbound_is_named_and_counted(
 
 @pytest.mark.asyncio
 async def test_an_inbound_the_game_emptied_reports_nothing(hub, tmp_path, monkeypatch, capsys):
-    config = _config(tmp_path, hub.url, "\n[daemon]\n")
+    config = _with_bre_game(_config(tmp_path, hub.url, "\n[daemon]\n"), tmp_path)
     daemon = daemon_module.NovaDaemon(config)
     monkeypatch.setattr(daemon.game_runner, "run_all_maintenance",
                         _maintenance_that(True, tmp_path / "inbound"))

@@ -7,6 +7,15 @@ Python-only release, which is the code that had been running in production.
 
 ## [Unreleased]
 
+### Fixed
+- **Packets for one league no longer run maintenance in every league** (Python and
+  PowerShell, #64). When a sync downloaded anything, the daemon ran every league set to
+  run on download, whichever league the packets were for. On a board that also plays
+  Immortal Barons a broadcast arrives nearly every sync, so bbs11 ran each of its four
+  BRE and FE leagues about 550 times a day, writing a log each time (69,753 logs, 458 MB
+  in 30 days). Now only the leagues that received packets run; the rest wait for their
+  schedule, which is reset only when every league has run.
+
 ## [0.7.1] — 2026-11-12
 
 Game runs can be seen from outside the daemon. Works against any hub 0.7.0 did; the

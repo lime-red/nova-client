@@ -31,7 +31,7 @@ import time
 import traceback
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 import toml
 
@@ -302,22 +302,17 @@ class NovaDaemon:
                 f"Sync complete: uploaded={uploaded}, downloaded={downloaded}, errors={errors}"
             )
 
-            # Trigger immediate maintenance if packets were downloaded, for the
-            # leagues that want it
+            # Run maintenance at once for the leagues packets arrived for, of
+            # those that want it. Only those: on a board that also plays IB, a
+            # broadcast arrives nearly every sync, and setting off every other
+            # league's game each time ran BRE and FE ~550 times a day for
+            # nothing (#64).
             if downloaded > 0:
-                leagues = [
-                    league_config
-                    for game_leagues in self.config.get("leagues", {}).values()
-                    for league_config in game_leagues.values()
-                    if league_config.get("enabled", True)
-                ]
-                if any(self._on_download(c) for c in leagues):
-                    self.log("INFO", "Packets downloaded - triggering immediate maintenance")
-                    # A league with no game_folder never runs maintenance, so
-                    # it is not one left waiting
-                    await self._run_triggered_maintenance(everyone=all(
-                        self._on_download(c) for c in leagues if c.get("game_folder")
-                    ))
+                due = self._due_on_download(client.metrics.get("leagues", {}))
+                if due:
+                    self.log("INFO", f"Packets downloaded for {', '.join(sorted(due))}"
+                                     " - triggering immediate maintenance")
+                    await self._run_triggered_maintenance(due)
                     await self._upload_replies()
                 else:
                     self.log("INFO", "Packets downloaded - maintenance waits for its schedule")
@@ -356,24 +351,42 @@ class NovaDaemon:
         finally:
             self._lock.release()
 
-    async def _run_triggered_maintenance(self, everyone: bool = True):
-        """Run maintenance triggered by packet download, for the leagues whose
-        run_maintenance_on_download is on (everyone: that is all of them)"""
+    def _maintained(self) -> Dict[str, dict]:
+        """The enabled leagues that run maintenance (have a game_folder), by
+        key as the runner and the client's metrics name them: BRE_015."""
+        return {
+            f"{game_type}_{league_id}": league_config
+            for game_type, game_leagues in self.config.get("leagues", {}).items()
+            for league_id, league_config in game_leagues.items()
+            if league_config.get("enabled", True) and league_config.get("game_folder")
+        }
+
+    def _due_on_download(self, synced: dict) -> Set[str]:
+        """The leagues a sync downloaded packets for that run maintenance when
+        packets arrive. synced is the client's metrics["leagues"]."""
+        maintained = self._maintained()
+        return {
+            key for key, counts in synced.items()
+            if counts.get("downloaded") and key in maintained
+            and self._on_download(maintained[key])
+        }
+
+    async def _run_triggered_maintenance(self, due: Set[str]):
+        """Run maintenance for the leagues in due, which packets just arrived for"""
         self.log("INFO", "Starting triggered maintenance (packets arrived)")
-        await self._run_maintenance("packet-triggered", select=self._on_download)
-        # Also update last_maintenance to reset the schedule, but only if every
-        # league ran: one left out would otherwise wait as long as packets keep
-        # arriving
-        if everyone:
+        await self._run_maintenance("packet-triggered", only=due)
+        # Also reset the schedule, but only if every league ran: one left out
+        # would otherwise wait as long as packets keep arriving
+        if due >= set(self._maintained()):
             self._last_maintenance = datetime.now()
 
-    async def _run_maintenance(self, reason: str, select=None):
-        """Run maintenance for all enabled leagues, or those select accepts"""
+    async def _run_maintenance(self, reason: str, only: Optional[Set[str]] = None):
+        """Run maintenance for all enabled leagues, or those named in only"""
         timeout = self.config["daemon"].get("maintenance_timeout", 300)
 
         try:
             results = await self.game_runner.run_all_maintenance(
-                timeout_per_league=timeout, select=select
+                timeout_per_league=timeout, only=only
             )
 
             success_count = sum(1 for r in results.values() if r.success)

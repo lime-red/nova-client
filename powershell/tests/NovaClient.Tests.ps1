@@ -958,6 +958,49 @@ Describe 'Nova Client <_.Name>' -ForEach $Targets {
             $output | Should -Not -Match 'running maintenance now'
         }
 
+        It 'runs maintenance only for the league packets arrived for (#64)' {
+            # A second league with a game of its own and nothing waiting: the
+            # hub holds a packet for BRE 555 only. Each league used to run as
+            # soon as any league downloaded anything.
+            $other = Join-Path $Script:Ws.Root 'game556'
+            $null = New-Item -ItemType Directory -Path $other -Force
+            Copy-Item (Join-Path $Script:Ws.Game 'BRNODES.DAT') $other
+            $second = @"
+        @{
+            Game        = 'BRE'
+            Number      = '556'
+            Enabled     = `$true
+            BbsIndex    = 2
+            OutboundDir = '$($Script:Ws.Outbound.Replace('\','\\'))'
+            InboundDir  = '$($other.Replace('\','\\'))'
+            GameFolder  = '$($other.Replace('\','\\'))'
+        }
+    )
+}
+"@
+            $text = (Get-Content $Script:Ws.Config -Raw).Replace(
+                'RunMaintenanceOnDownload   = $false', 'RunMaintenanceOnDownload   = $true')
+            $text = $text.Substring(0, $text.LastIndexOf('    )')) + $second
+            $text | Set-Content $Script:Ws.Config
+            $jobShell = $_.Shell
+            $jobScript = $_.Script
+            $jobConfig = $Script:Ws.Config
+            $job = Start-Job -ScriptBlock {
+                & $using:jobShell -NoProfile -ExecutionPolicy Bypass `
+                    -File $using:jobScript -Config $using:jobConfig -Daemon
+            }
+            try {
+                Start-Sleep -Seconds 8
+                $output = (Receive-Job $job) | Out-String
+            }
+            finally {
+                Stop-Job $job -ErrorAction SilentlyContinue
+                Remove-Job $job -Force -ErrorAction SilentlyContinue
+            }
+            $output | Should -Match 'running maintenance now for BRE_555\r?\n'
+            $output | Should -Not -Match 'BRE_556: \d+ file\(s\) still in inbound'
+        }
+
         It 'refuses a RunMaintenanceOnDownload that is not $true or $false' {
             (Get-Content $Script:Ws.Config -Raw).Replace(
                 "GameFolder  = '", "RunMaintenanceOnDownload = 'no'`n            GameFolder  = '") |

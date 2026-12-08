@@ -138,7 +138,8 @@ To remove it: `Unregister-ScheduledTask -TaskName NovaClient -Confirm:$false`
 ## Running the game
 
 In `-Daemon` mode the client runs e.g. `BRE PLANETARY` in the game folder, either on
-`MaintenanceIntervalSeconds` or immediately when packets arrive (`RunMaintenanceOnDownload`).
+`MaintenanceIntervalSeconds` or immediately when packets arrive for that league
+(`RunMaintenanceOnDownload`); leagues that received nothing wait for their schedule.
 `Daemon.RunMaintenanceOnDownload` applies to every league unless the league sets its own
 `RunMaintenanceOnDownload`. Immortal Barons sends packets on every run, so its leagues are
 best left to the schedule (`RunMaintenanceOnDownload = $false` in the league).

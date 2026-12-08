@@ -1131,7 +1131,8 @@ function Invoke-NovaLeagueDownload {
 function Invoke-NovaSync {
     <#
         One full sync pass over every enabled league.
-        Returns an object with Uploaded / Downloaded / Errors.
+        Returns an object with Uploaded / Downloaded / Errors, and Arrived:
+        the keys of the leagues it downloaded packets for.
 
         -UploadOnly sends outbound packets and downloads nothing: the pass
         after maintenance has written replies, which must not trigger another.
@@ -1228,6 +1229,8 @@ function Complete-NovaRun {
         Uploaded   = $Script:Metrics.total_uploaded
         Downloaded = $Script:Metrics.total_downloaded
         Errors     = $Script:Metrics.errors.Count
+        # The leagues this pass downloaded packets for, by key (BRE_555)
+        Arrived    = @($Script:Metrics.leagues.Keys | Where-Object { $Script:Metrics.leagues[$_].downloaded -gt 0 })
     }
 }
 
@@ -1340,15 +1343,14 @@ function Invoke-NovaAllMaintenance {
         Returns Ran and Failed counts. Failures used to go uncounted, so a
         daemon whose game never ran still reported no errors.
 
-        -OnDownload runs only the leagues that want maintenance when packets
-        arrive (Test-NovaMaintenanceOnDownload).
+        -Only runs just the leagues with those keys (BRE_555).
 
         Afterwards, warns about anything left in each league's inbound. Only
         leagues that ran are judged, and nothing downloads during maintenance,
         so everything there was there before it. A league that did not run
         keeps what its last run left.
     #>
-    param([hashtable] $Cfg, [switch] $OnDownload)
+    param([hashtable] $Cfg, [string[]] $Only)
 
     $timeout = [int](Get-NovaSetting $Cfg 'Daemon.MaintenanceTimeoutSeconds' 300)
     $ran = 0
@@ -1359,7 +1361,7 @@ function Invoke-NovaAllMaintenance {
     }
     foreach ($league in (Get-NovaLeagues -Cfg $Cfg)) {
         if (-not $league.GameFolder) { continue }
-        if ($OnDownload -and -not (Test-NovaMaintenanceOnDownload -Cfg $Cfg -League $league)) { continue }
+        if ($PSBoundParameters.ContainsKey('Only') -and $Only -notcontains $league.Key) { continue }
         if (Invoke-NovaGameMaintenance -League $league -TimeoutSeconds $timeout) { $ran++ }
         else { $failed++ }
 
@@ -1785,11 +1787,12 @@ function Start-NovaDaemon {
     $maintInterval = [int](Get-NovaSetting $Cfg 'Daemon.MaintenanceIntervalSeconds' 600)
     $maintOnDownload = [bool](Get-NovaSetting $Cfg 'Daemon.RunMaintenanceOnDownload' $true)
     $leagues = @(Get-NovaLeagues -Cfg $Cfg)
-    # Whether any league runs when packets arrive, and whether every league
-    # that runs maintenance at all does
-    $anyOnDownload = @($leagues | Where-Object { Test-NovaMaintenanceOnDownload -Cfg $Cfg -League $_ }).Count -gt 0
-    $allOnDownload = @($leagues | Where-Object {
-            $_.GameFolder -and -not (Test-NovaMaintenanceOnDownload -Cfg $Cfg -League $_) }).Count -eq 0
+    # The leagues that run maintenance at all, and of them those that run it
+    # as soon as their packets arrive
+    $maintained = @($leagues | Where-Object { $_.GameFolder } | ForEach-Object { $_.Key })
+    $onDownload = @($leagues | Where-Object {
+            $_.GameFolder -and (Test-NovaMaintenanceOnDownload -Cfg $Cfg -League $_) } |
+            ForEach-Object { $_.Key })
 
     # The version and hub are already on the startup banner in Invoke-NovaMain.
     Write-NovaLog INFO 'Daemon mode'
@@ -1828,19 +1831,26 @@ function Start-NovaDaemon {
                 $stats.packets_downloaded += $result.Downloaded
                 $stats.errors += $result.Errors
 
-                if ($result.Downloaded -gt 0 -and -not $anyOnDownload) {
+                # Only the leagues packets arrived for, of those that want
+                # it. On a board that also plays IB a broadcast arrives nearly
+                # every sync, and running every league each time ran BRE and
+                # FE hundreds of times a day for nothing (#64).
+                $due = @($result.Arrived | Where-Object { $onDownload -contains $_ })
+                if ($result.Downloaded -gt 0 -and $due.Count -eq 0) {
                     Write-NovaLog INFO "$($result.Downloaded) packet(s) arrived; maintenance waits for its schedule"
                 }
                 elseif ($result.Downloaded -gt 0) {
-                    Write-NovaLog INFO "$($result.Downloaded) packet(s) arrived; running maintenance now"
-                    $maint = Invoke-NovaAllMaintenance -Cfg $Cfg -OnDownload
+                    Write-NovaLog INFO "$($result.Downloaded) packet(s) arrived; running maintenance now for $($due -join ', ')"
+                    $maint = Invoke-NovaAllMaintenance -Cfg $Cfg -Only $due
                     $stats.maintenance_count += $maint.Ran
                     $stats.errors += $maint.Failed
                     # Reset the scheduled clock too, so we don't immediately run
                     # a second time for the same batch of packets - but only if
                     # every league ran: one left out would otherwise wait as
                     # long as packets keep arriving.
-                    if ($allOnDownload) { $lastMaintenance = Get-Date }
+                    if (@($maintained | Where-Object { $due -notcontains $_ }).Count -eq 0) {
+                        $lastMaintenance = Get-Date
+                    }
 
                     # Send the replies maintenance just wrote now, rather than
                     # a sync interval from now.
