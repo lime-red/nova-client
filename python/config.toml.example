@@ -25,8 +25,9 @@ enabled = true
 sync_interval = 120               # seconds between Nova Hub sync polls
 maintenance_interval = 600        # seconds between scheduled game maintenance runs
 maintenance_timeout = 300         # max seconds to wait for game maintenance to complete
-# Run maintenance immediately when packets arrive, rather than waiting for the
-# next scheduled run. This applies to every league unless the league sets its
+# Run a league's maintenance immediately when packets arrive for it, rather than
+# waiting for the next scheduled run. Only the leagues that received packets
+# run. This applies to every league unless the league sets its
 # own run_maintenance_on_download (see the Immortal Barons example below).
 run_maintenance_on_download = true
 

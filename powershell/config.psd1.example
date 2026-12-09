@@ -82,8 +82,9 @@
         # Give up on a maintenance run after this long and kill the process tree.
         MaintenanceTimeoutSeconds = 300
 
-        # Run maintenance immediately when packets arrive, instead of waiting
-        # for the next scheduled run. This is what keeps turnaround quick.
+        # Run a league's maintenance immediately when packets arrive for it,
+        # instead of waiting for the next scheduled run. Only the leagues that
+        # received packets run. This is what keeps turnaround quick.
         # It applies to every league unless the league sets its own
         # RunMaintenanceOnDownload (see the Immortal Barons example below).
         RunMaintenanceOnDownload = $true

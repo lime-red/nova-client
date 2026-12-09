@@ -121,7 +121,9 @@ lredir maps to the BBS tree) rather than from `drive_c`, list it in
 their own config files, so maintenance has to see the same drive; set
 `game_dos_path` on that drive too.
 
-`run_maintenance_on_download` applies to every league unless the league sets
+`run_maintenance_on_download` runs a league's maintenance as soon as packets
+arrive for that league; leagues that received nothing wait for their schedule.
+It applies to every league unless the league sets
 its own in `[leagues.<game>.<id>]`. Immortal Barons sends packets on every run,
 so its leagues are best left to the schedule:
 

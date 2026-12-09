@@ -20,7 +20,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, Optional, Set
 
 from client import GAME_LETTERS
 
@@ -823,11 +823,11 @@ $_quiet = (1)
     async def run_all_maintenance(
         self,
         timeout_per_league: float = 300.0,
-        select: Optional[Callable[[dict], bool]] = None,
+        only: Optional[Set[str]] = None,
     ) -> Dict[str, GameRunResult]:
         """
-        Run maintenance for all enabled leagues, or those of them select
-        accepts (given each league's config).
+        Run maintenance for all enabled leagues, or those of them named in
+        only, by key ("BRE_555").
 
         Returns:
             Dict mapping league keys (e.g., "BRE_555") to their results
@@ -839,7 +839,8 @@ $_quiet = (1)
             for league_id, league_config in game_leagues.items():
                 if not league_config.get("enabled", True):
                     continue
-                if select is not None and not select(league_config):
+                league_key = f"{game_type}_{league_id}"
+                if only is not None and league_key not in only:
                     continue
 
                 # Skip if no game_folder configured
@@ -847,7 +848,6 @@ $_quiet = (1)
                     self.log("DEBUG", f"Skipping {game_type}.{league_id} - no game_folder configured")
                     continue
 
-                league_key = f"{game_type}_{league_id}"
                 result = await self.run_maintenance(
                     game_type, league_id, league_config, timeout_per_league
                 )
