@@ -1,0 +1,19 @@
+# gitea-runner config for novahub-hl's nova-client deploy runner (deploy/ci/README.md).
+log:
+  level: info
+runner:
+  file: /var/lib/gitea-runner/.runner
+  # One deploy at a time.
+  capacity: 1
+  timeout: 90m
+  # A deploy in flight finishes before the runner stops.
+  shutdown_timeout: 90m
+  fetch_timeout: 5s
+  fetch_interval: 10s
+  fetch_interval_max: 10s
+  labels:
+    - "novadeploy:host"
+cache:
+  enabled: false
+host:
+  workdir_parent: /var/lib/gitea-runner/work

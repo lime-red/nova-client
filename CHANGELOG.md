@@ -7,6 +7,16 @@ Python-only release, which is the code that had been running in production.
 
 ## [Unreleased]
 
+### Changed
+- **A release tag now releases itself** (`.gitea/workflows/release.yml`,
+  `deploy/ci/README.md`). Pushing `X.Y.Z` checks that the tests passed on the
+  tagged commit, publishes the notes to gitea and GitHub, and deploys to the
+  boards one at a time. Each board waits until the client is between syncs and
+  game runs before restarting it, and rolls back if it does not stay up.
+  Nothing in the client itself changes.
+- `tools/release.sh` reads the notes from the tag rather than the working tree,
+  and talks to GitHub's API with `GH_TOKEN` rather than through `gh`.
+
 ## [0.7.2] — 2026-12-09
 
 Maintenance runs only where packets arrived. Works against any hub 0.7.1 did; the

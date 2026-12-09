@@ -1,0 +1,129 @@
+# A release tag (bare X.Y.Z) publishes its notes and deploys it to the boards.
+#
+#   gate     the tag is X.Y.Z, its VERSION agrees, it is on main, and "Nova
+#            Client Tests" passed on its commit (deploy/ci/gate.py; waits
+#            while they are still running, as they are for a release commit
+#            tagged straight after the push).
+#   notes    tools/release.sh: CHANGELOG.md's section for the version, from the
+#            tag, as the gitea and GitHub releases. Waits for the tag to reach
+#            GitHub through the push mirror.
+#   deploy   on novahub-hl's runner (label `novadeploy`; deploy/ci/README.md),
+#            board by board over tailscale ssh as nova-deploy, in the order of
+#            the repository variable NOVA_DEPLOY_HOSTS. Each board runs
+#            nova-client-deploy <tag> (lime/ansible role nova_client_deploy),
+#            which checks the tag again, waits for the client to be idle,
+#            restarts it and rolls back if it does not stay up. The first
+#            board that fails stops the rest.
+#
+# Dispatch with a tag to re-run either half for a tag pushed earlier, and with
+# `hosts` to deploy to some boards only. Never on pull requests: the deploy
+# runner runs whatever a workflow says, so only tags on main reach it.
+name: release
+
+on:
+  push:
+    tags: ["[0-9]*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (X.Y.Z), already on main
+        required: true
+      hosts:
+        description: Boards to deploy to, space-separated (default NOVA_DEPLOY_HOSTS)
+        required: false
+      deploy:
+        description: Deploy to the boards (false publishes the notes only)
+        type: boolean
+        default: true
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      sha: ${{ steps.tag.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: The tag is a release on main
+        id: tag
+        run: |
+          case "$TAG" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "not a release tag (X.Y.Z): $TAG" >&2; exit 1 ;;
+          esac
+          git fetch -q --tags origin
+          sha=$(git rev-parse -q --verify "refs/tags/$TAG^{commit}") || { echo "no tag $TAG" >&2; exit 1; }
+          git merge-base --is-ancestor "$sha" origin/main || { echo "$TAG is not on main" >&2; exit 1; }
+          version=$(git show "$sha:VERSION" | tr -d '[:space:]')
+          [ "$version" = "$TAG" ] || { echo "VERSION at $TAG is $version" >&2; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "$TAG is $sha on main"
+
+      - name: Tests passed on that commit
+        env:
+          GITEA_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        # The gate as main has it, not as the tag being judged has it.
+        run: python3 deploy/ci/gate.py "${{ steps.tag.outputs.sha }}" --wait 2700
+
+  notes:
+    needs: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Publish the release notes
+        env:
+          # A token that may create releases on lime/nova-client; the job's
+          # own token when it can, as the RELEASE_TOKEN secret otherwise.
+          GITEA_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          # Fine-grained GitHub token, lime-red/nova-client, Contents: write.
+          GH_TOKEN: ${{ secrets.GH_RELEASE_TOKEN }}
+        run: tools/release.sh "$TAG" --wait-for-github 900
+
+  deploy:
+    needs: gate
+    if: ${{ github.event_name == 'push' || inputs.deploy }}
+    runs-on: novadeploy
+    # The gate is done; each board may wait up to 20 minutes for its client
+    # to be idle.
+    timeout-minutes: 90
+    env:
+      HOSTS: ${{ inputs.hosts || vars.NOVA_DEPLOY_HOSTS }}
+    steps:
+      - name: Deploy, board by board
+        # Host mode: no node, so no `uses:`; plain shell as gitea-runner.
+        run: |
+          [ -n "$HOSTS" ] || { echo "set the repository variable NOVA_DEPLOY_HOSTS (e.g. bbs11-hl.taild204f.ts.net bbs12-hl.taild204f.ts.net bbs10-hl.taild204f.ts.net)" >&2; exit 1; }
+          for host in $HOSTS; do
+            echo "::group::$host"
+            if ! ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 \
+                   "nova-deploy@$host" nova-client-deploy "$TAG"; then
+              echo "::endgroup::"
+              echo "STOPPED at $host; the boards after it were not touched" >&2
+              exit 1
+            fi
+            echo "::endgroup::"
+          done
+
+      - name: Where each board stands
+        if: always()
+        run: |
+          for host in $HOSTS; do
+            ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 \
+                "nova-deploy@$host" nova-client-deploy status || echo "[$host] unreachable"
+          done

@@ -1,0 +1,21 @@
+# Gitea Actions runner for nova-client deploys, on novahub-hl (deploy/ci/README.md).
+[Unit]
+Description=Gitea Actions runner for nova-client deploys
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/var/lib/gitea-runner/.runner
+
+[Service]
+User=gitea-runner
+Group=gitea-runner
+WorkingDirectory=/var/lib/gitea-runner
+ExecStart=/usr/local/bin/gitea-runner daemon --config /etc/act_runner/config.yaml
+Restart=on-failure
+RestartSec=30
+# Host mode runs the job's processes in this unit's cgroup; mixed signals only
+# the runner, which then waits for the job (as on eqx-hl's deploy runner).
+KillMode=mixed
+TimeoutStopSec=95min
+
+[Install]
+WantedBy=multi-user.target
