@@ -79,8 +79,8 @@ jobs:
       # The runner image has no PowerShell, so every `shell: pwsh` step failed
       # before running anything: this job was red on every push from the day it
       # was added, and no Pester test ever ran in CI. Install it from the
-      # release tarball (no apt repo or sudo needed). Pinned, so a new release
-      # cannot change CI under us.
+      # release tarball, pinned so a new release cannot change CI under us. Only
+      # ICU, below, comes from apt.
       - name: Install PowerShell
         run: |
           PWSH_VERSION=7.6.6
@@ -91,6 +91,15 @@ jobs:
           chmod +x "$HOME/.local/opt/pwsh/pwsh"
           ln -sf "$HOME/.local/opt/pwsh/pwsh" "$HOME/.local/bin/pwsh"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          # .NET needs ICU, and the runner image stopped shipping it (early
+          # December 2026: pwsh aborted with "Couldn't find a valid ICU
+          # package"). libicu-dev pulls in whichever libicuNN the image's
+          # Ubuntu has, so this does not name a version.
+          if ! ldconfig -p | grep -q 'libicuuc\.so'; then
+            SUDO=$(command -v sudo || true)
+            $SUDO apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y -qq --no-install-recommends libicu-dev
+          fi
           "$HOME/.local/bin/pwsh" -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
 
       # PSScriptAnalyzer catches the class of bug that killed the old
