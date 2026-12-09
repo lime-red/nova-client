@@ -61,7 +61,8 @@ if $dry_run; then
 fi
 
 notes_file=$(mktemp)
-trap 'rm -f "$notes_file"' EXIT
+reply=$(mktemp)
+trap 'rm -f "$notes_file" "$reply"' EXIT
 printf '%s\n' "$notes" > "$notes_file"
 
 # GitHub
@@ -76,13 +77,26 @@ fi
 # gitea
 : "${GITEA_TOKEN:?set GITEA_TOKEN to a gitea token with write access to $GITEA_OWNER/$repo}"
 api="$GITEA_URL/api/v1/repos/$GITEA_OWNER/$repo/releases"
-status=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: token $GITEA_TOKEN" "$api/tags/$tag")
-if [[ $status == 200 ]]; then
-    echo "gitea: $tag already released, left alone"
-else
-    python3 -c 'import json, sys; print(json.dumps({"tag_name": sys.argv[1], "name": sys.argv[2], "body": open(sys.argv[3]).read()}))' \
-        "$tag" "$title" "$notes_file" |
-        curl -sf -X POST -H "Authorization: token $GITEA_TOKEN" -H 'Content-Type: application/json' \
-            --data @- "$api" >/dev/null
-    echo "gitea: released $tag"
-fi
+# Gitea's refusals carry a JSON "message"; show it rather than failing silently.
+refused() {
+    echo "gitea: $1 failed (HTTP $2): $(python3 -c 'import json, sys
+try: print(json.load(open(sys.argv[1])).get("message", ""))
+except Exception: print(open(sys.argv[1]).read()[:300])' "$reply")" >&2
+    echo "gitea: the token needs the write:repository scope, and its user write access to $GITEA_OWNER/$repo." >&2
+    exit 1
+}
+
+status=$(curl -s -o "$reply" -w '%{http_code}' -H "Authorization: token $GITEA_TOKEN" "$api/tags/$tag")
+case $status in
+    200) echo "gitea: $tag already released, left alone" ;;
+    404)
+        status=$(python3 -c 'import json, sys; print(json.dumps({"tag_name": sys.argv[1], "name": sys.argv[2], "body": open(sys.argv[3]).read()}))' \
+                     "$tag" "$title" "$notes_file" |
+                 curl -s -o "$reply" -w '%{http_code}' -X POST \
+                     -H "Authorization: token $GITEA_TOKEN" -H 'Content-Type: application/json' \
+                     --data @- "$api")
+        [[ $status == 201 ]] || refused "creating the $tag release" "$status"
+        echo "gitea: released $tag"
+        ;;
+    *) refused "checking for an existing $tag release" "$status" ;;
+esac
