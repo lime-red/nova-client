@@ -7,6 +7,12 @@ Python-only release, which is the code that had been running in production.
 
 ## [Unreleased]
 
+## [0.7.2] — 2026-12-09
+
+Maintenance runs only where packets arrived. Works against any hub 0.7.1 did; the
+vendored spec is nova-hub v0.14.0's, which adds only the validation error's `ctx` and
+`input` fields.
+
 ### Fixed
 - **Packets for one league no longer run maintenance in every league** (Python and
   PowerShell, #64). When a sync downloaded anything, the daemon ran every league set to
