@@ -962,8 +962,13 @@ Describe 'Nova Client <_.Name>' -ForEach $Targets {
             # A second league with a game of its own and nothing waiting: the
             # hub holds a packet for BRE 555 only. Each league used to run as
             # soon as any league downloaded anything.
+            # Its own folders: validation refuses any two leagues sharing one
             $other = Join-Path $Script:Ws.Root 'game556'
-            $null = New-Item -ItemType Directory -Path $other -Force
+            $otherIn = Join-Path $Script:Ws.Root 'inbound556'
+            $otherOut = Join-Path $Script:Ws.Root 'outbound556'
+            foreach ($dir in @($other, $otherIn, $otherOut)) {
+                $null = New-Item -ItemType Directory -Path $dir -Force
+            }
             Copy-Item (Join-Path $Script:Ws.Game 'BRNODES.DAT') $other
             $second = @"
         @{
@@ -971,8 +976,8 @@ Describe 'Nova Client <_.Name>' -ForEach $Targets {
             Number      = '556'
             Enabled     = `$true
             BbsIndex    = 2
-            OutboundDir = '$($Script:Ws.Outbound.Replace('\','\\'))'
-            InboundDir  = '$($other.Replace('\','\\'))'
+            OutboundDir = '$($otherOut.Replace('\','\\'))'
+            InboundDir  = '$($otherIn.Replace('\','\\'))'
             GameFolder  = '$($other.Replace('\','\\'))'
         }
     )
@@ -997,6 +1002,7 @@ Describe 'Nova Client <_.Name>' -ForEach $Targets {
                 Stop-Job $job -ErrorAction SilentlyContinue
                 Remove-Job $job -Force -ErrorAction SilentlyContinue
             }
+            $output | Should -Not -Match 'invalid configuration'
             $output | Should -Match 'running maintenance now for BRE_555\r?\n'
             $output | Should -Not -Match 'BRE_556: \d+ file\(s\) still in inbound'
         }
