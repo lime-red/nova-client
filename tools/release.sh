@@ -78,36 +78,62 @@ fi
 body=$(python3 -c 'import json, sys; print(json.dumps({"tag_name": sys.argv[1], "name": sys.argv[2], "body": sys.stdin.read()}))' \
     "$tag" "$title" <<< "$notes")
 
-# HTTP status of a GET.
-status_of() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+reply=$(mktemp)
+trap 'rm -f "$reply"' EXIT
+
+# HTTP status of a request; the reply is kept in $reply.
+status_of() { curl -s -o "$reply" -w '%{http_code}' "$@"; }
+
+# Stop, saying what the server said. Both gitea and GitHub put the reason in a
+# JSON "message"; without this a refused token ended the script silently.
+refused() {  # <side> <what> <status> <what the token needs>
+    echo "$1: $2 failed (HTTP $3): $(python3 -c 'import json, sys
+try: print(json.load(open(sys.argv[1])).get("message", ""))
+except Exception: print(open(sys.argv[1]).read()[:300])' "$reply")" >&2
+    echo "$1: $4" >&2
+    exit 1
+}
 
 # gitea first: it does not wait on the mirror.
 api="$GITEA_URL/api/v1/repos/$GITEA_OWNER/$repo/releases"
-if [[ $(status_of -H "Authorization: token $GITEA_TOKEN" "$api/tags/$tag") == 200 ]]; then
-    echo "gitea: $tag already released, left alone"
-else
-    curl -sf -X POST -H "Authorization: token $GITEA_TOKEN" -H 'Content-Type: application/json' \
-        --data "$body" "$api" >/dev/null
-    echo "gitea: released $tag"
-fi
+gitea_needs="the token needs the write:repository scope, and its user write access to $GITEA_OWNER/$repo."
+status=$(status_of -H "Authorization: token $GITEA_TOKEN" "$api/tags/$tag")
+case $status in
+    200) echo "gitea: $tag already released, left alone" ;;
+    404)
+        status=$(status_of -X POST -H "Authorization: token $GITEA_TOKEN" \
+                     -H 'Content-Type: application/json' --data "$body" "$api")
+        [[ $status == 201 ]] || refused gitea "creating the $tag release" "$status" "$gitea_needs"
+        echo "gitea: released $tag"
+        ;;
+    *) refused gitea "checking for an existing $tag release" "$status" "$gitea_needs" ;;
+esac
 
 # GitHub
 gh_headers=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json"
             -H "X-GitHub-Api-Version: 2022-11-28")
 gh_repo="$GITHUB_API/repos/$GITHUB_OWNER/$repo"
-if [[ $(status_of "${gh_headers[@]}" "$gh_repo/releases/tags/$tag") == 200 ]]; then
-    echo "GitHub: $tag already released, left alone"
-else
-    # Without the tag, GitHub would make one from the default branch.
-    deadline=$((SECONDS + wait_github))
-    until [[ $(status_of "${gh_headers[@]}" "$gh_repo/git/ref/tags/$tag") == 200 ]]; do
-        if (( SECONDS >= deadline )); then
-            echo "GitHub: no tag $tag on $GITHUB_OWNER/$repo yet (the push mirror carries it); not released" >&2
-            exit 1
-        fi
-        echo "GitHub: waiting for the mirror to push $tag"
-        sleep 30
-    done
-    curl -sf -X POST "${gh_headers[@]}" --data "$body" "$gh_repo/releases" >/dev/null
-    echo "GitHub: released $tag"
-fi
+gh_needs="GH_TOKEN needs Contents: write on $GITHUB_OWNER/$repo."
+status=$(status_of "${gh_headers[@]}" "$gh_repo/releases/tags/$tag")
+case $status in
+    200) echo "GitHub: $tag already released, left alone" ;;
+    404)
+        # Without the tag, GitHub would make one from the default branch.
+        deadline=$((SECONDS + wait_github))
+        while :; do
+            status=$(status_of "${gh_headers[@]}" "$gh_repo/git/ref/tags/$tag")
+            [[ $status == 200 ]] && break
+            [[ $status == 404 ]] || refused GitHub "looking for the tag $tag" "$status" "$gh_needs"
+            if (( SECONDS >= deadline )); then
+                echo "GitHub: no tag $tag on $GITHUB_OWNER/$repo yet (the push mirror carries it); not released" >&2
+                exit 1
+            fi
+            echo "GitHub: waiting for the mirror to push $tag"
+            sleep 30
+        done
+        status=$(status_of -X POST "${gh_headers[@]}" --data "$body" "$gh_repo/releases")
+        [[ $status == 201 ]] || refused GitHub "creating the $tag release" "$status" "$gh_needs"
+        echo "GitHub: released $tag"
+        ;;
+    *) refused GitHub "checking for an existing $tag release" "$status" "$gh_needs" ;;
+esac
