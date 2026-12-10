@@ -54,9 +54,9 @@ gets there can only move a client between release tags that are on main.
 ## Setting it up
 
 1. lime/ansible: enrol the three boards in `role-nova_client_deploy`. bbs11's
-   NetBox config context sets `nova_client_deploy_owner: eqx`,
-   `nova_client_deploy_checkout: /opt/eqx/nova-client` and
-   `nova_client_deploy_unit: eqx-nova`. Then run `apply_host_config` on each.
+   NetBox config context sets
+   `"nova_client_deploy": {"owner": "eqx", "checkout": "/opt/eqx/nova-client", "unit": "eqx-nova"}`;
+   bbs10 and bbs12 need nothing. Then run `apply_host_config` on each.
 2. Tailnet: tag novahub-hl `tag:nova-deploy`. Add the ssh rule
    `tag:nova-deploy → tag:bbs` as `nova-deploy`, and a tcp:22 grant to match.
 3. On novahub-hl, from any checkout of this repo: `sudo sh deploy/ci/install.sh`.
