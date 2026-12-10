@@ -7,6 +7,13 @@ Python-only release, which is the code that had been running in production.
 
 ## [Unreleased]
 
+### Fixed
+- **`--validate` names a folder it can't reach instead of crashing** (Python, #65). A
+  `game_folder`, `inbound_dir` or `outbound_dir` under a folder the client's user may not
+  enter (another user's home, say) made Python before 3.14 raise in the existence check,
+  so validation ended in a traceback. It now reports that the directory cannot be checked,
+  naming the league and the setting.
+
 ### Changed
 - **A release tag now releases itself** (`.gitea/workflows/release.yml`,
   `deploy/ci/README.md`). Pushing `X.Y.Z` checks that the tests passed on the
