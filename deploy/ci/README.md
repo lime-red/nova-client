@@ -6,7 +6,7 @@ Pushing a release tag (bare `X.Y.Z`, on main) is the whole release:
 | Job | Runs on | What it does |
 |---|---|---|
 | `gate` | any runner | The tag is `X.Y.Z`, `VERSION` at the tag agrees, the tag is on main, and every "Nova Client Tests" job passed on its commit (`gate.py`, which waits up to 45 min while they still run). |
-| `notes` | any runner | `tools/release.sh <tag>`: the tag's CHANGELOG.md section as the gitea release, then the GitHub one once the push mirror has carried the tag there. |
+| `notes` | any runner | `tools/release.sh <tag>`: the tag's CHANGELOG.md section as the gitea release, then the GitHub one once the push mirror has carried the tag there. Each side is tried even if the other fails; a refused or missing token fails the job, with the reason, but does not stop the deploy. |
 | `deploy` | novahub-hl (`novadeploy`) | Board by board, in the order of `NOVA_DEPLOY_HOSTS`, `ssh nova-deploy@<board> nova-client-deploy <tag>`. The first board that fails stops the rest. |
 
 Dispatch the workflow with a tag to re-run it for an older tag. Set `deploy: false`

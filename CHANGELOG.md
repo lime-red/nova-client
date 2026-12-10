@@ -15,7 +15,10 @@ Python-only release, which is the code that had been running in production.
   game runs before restarting it, and rolls back if it does not stay up.
   Nothing in the client itself changes.
 - `tools/release.sh` reads the notes from the tag rather than the working tree,
-  and talks to GitHub's API with `GH_TOKEN` rather than through `gh`.
+  and talks to GitHub's API with `GH_TOKEN` rather than through `gh`. When
+  gitea or GitHub refuses, it prints why and what the token needs. Each side
+  is tried even if the other fails, and the script exits 1 if either did, so
+  the release run shows it.
 
 ## [0.7.2] — 2026-12-09
 
