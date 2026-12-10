@@ -17,6 +17,9 @@
 # --wait-for-github waits that long for it. A side that already has the
 # release is left alone, so a re-run is safe.
 #
+# Each side is published even if the other fails; the exit status is 1 if
+# either did, with the server's reason and what the token needs.
+#
 # Needs: GITEA_TOKEN that may create releases on the gitea repo; GH_TOKEN, a
 # GitHub token with Contents: write on the GitHub repo. curl and python3.
 set -euo pipefail
@@ -72,9 +75,6 @@ if $dry_run; then
     exit 0
 fi
 
-: "${GITEA_TOKEN:?set GITEA_TOKEN to a gitea token that may create releases on $GITEA_OWNER/$repo}"
-: "${GH_TOKEN:?set GH_TOKEN to a GitHub token with Contents: write on $GITHUB_OWNER/$repo}"
-
 body=$(python3 -c 'import json, sys; print(json.dumps({"tag_name": sys.argv[1], "name": sys.argv[2], "body": sys.stdin.read()}))' \
     "$tag" "$title" <<< "$notes")
 
@@ -84,8 +84,9 @@ trap 'rm -f "$reply"' EXIT
 # HTTP status of a request; the reply is kept in $reply.
 status_of() { curl -s -o "$reply" -w '%{http_code}' "$@"; }
 
-# Stop, saying what the server said. Both gitea and GitHub put the reason in a
-# JSON "message"; without this a refused token ended the script silently.
+# Stop this side, saying what the server said. Both gitea and GitHub put the
+# reason in a JSON "message"; without this a refused token ended the script
+# silently.
 refused() {  # <side> <what> <status> <what the token needs>
     echo "$1: $2 failed (HTTP $3): $(python3 -c 'import json, sys
 try: print(json.load(open(sys.argv[1])).get("message", ""))
@@ -94,46 +95,69 @@ except Exception: print(open(sys.argv[1]).read()[:300])' "$reply")" >&2
     exit 1
 }
 
-# gitea first: it does not wait on the mirror.
-api="$GITEA_URL/api/v1/repos/$GITEA_OWNER/$repo/releases"
-gitea_needs="the token needs the write:repository scope, and its user write access to $GITEA_OWNER/$repo."
-status=$(status_of -H "Authorization: token $GITEA_TOKEN" "$api/tags/$tag")
-case $status in
-    200) echo "gitea: $tag already released, left alone" ;;
-    404)
-        status=$(status_of -X POST -H "Authorization: token $GITEA_TOKEN" \
-                     -H 'Content-Type: application/json' --data "$body" "$api")
-        [[ $status == 201 ]] || refused gitea "creating the $tag release" "$status" "$gitea_needs"
-        echo "gitea: released $tag"
-        ;;
-    *) refused gitea "checking for an existing $tag release" "$status" "$gitea_needs" ;;
-esac
+# Each side runs in a subshell, so one that fails (a refused or missing token,
+# the mirror not there yet) does not keep the other from publishing; the
+# script still exits 1 if either failed, so CI shows it.
+publish_gitea() {
+    local api="$GITEA_URL/api/v1/repos/$GITEA_OWNER/$repo/releases" status
+    local needs="the token needs the write:repository scope, and its user write access to $GITEA_OWNER/$repo."
+    if [[ -z ${GITEA_TOKEN:-} ]]; then
+        echo "gitea: GITEA_TOKEN is not set; $needs" >&2
+        exit 1
+    fi
+    status=$(status_of -H "Authorization: token $GITEA_TOKEN" "$api/tags/$tag")
+    case $status in
+        200) echo "gitea: $tag already released, left alone" ;;
+        404)
+            status=$(status_of -X POST -H "Authorization: token $GITEA_TOKEN" \
+                         -H 'Content-Type: application/json' --data "$body" "$api")
+            [[ $status == 201 ]] || refused gitea "creating the $tag release" "$status" "$needs"
+            echo "gitea: released $tag"
+            ;;
+        *) refused gitea "checking for an existing $tag release" "$status" "$needs" ;;
+    esac
+}
 
-# GitHub
-gh_headers=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json"
-            -H "X-GitHub-Api-Version: 2022-11-28")
-gh_repo="$GITHUB_API/repos/$GITHUB_OWNER/$repo"
-gh_needs="GH_TOKEN needs Contents: write on $GITHUB_OWNER/$repo."
-status=$(status_of "${gh_headers[@]}" "$gh_repo/releases/tags/$tag")
-case $status in
-    200) echo "GitHub: $tag already released, left alone" ;;
-    404)
-        # Without the tag, GitHub would make one from the default branch.
-        deadline=$((SECONDS + wait_github))
-        while :; do
-            status=$(status_of "${gh_headers[@]}" "$gh_repo/git/ref/tags/$tag")
-            [[ $status == 200 ]] && break
-            [[ $status == 404 ]] || refused GitHub "looking for the tag $tag" "$status" "$gh_needs"
-            if (( SECONDS >= deadline )); then
-                echo "GitHub: no tag $tag on $GITHUB_OWNER/$repo yet (the push mirror carries it); not released" >&2
-                exit 1
-            fi
-            echo "GitHub: waiting for the mirror to push $tag"
-            sleep 30
-        done
-        status=$(status_of -X POST "${gh_headers[@]}" --data "$body" "$gh_repo/releases")
-        [[ $status == 201 ]] || refused GitHub "creating the $tag release" "$status" "$gh_needs"
-        echo "GitHub: released $tag"
-        ;;
-    *) refused GitHub "checking for an existing $tag release" "$status" "$gh_needs" ;;
-esac
+publish_github() {
+    local gh_repo="$GITHUB_API/repos/$GITHUB_OWNER/$repo" status deadline
+    local needs="GH_TOKEN needs Contents: write on $GITHUB_OWNER/$repo."
+    if [[ -z ${GH_TOKEN:-} ]]; then
+        echo "GitHub: GH_TOKEN is not set; $needs" >&2
+        exit 1
+    fi
+    local gh_headers=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json"
+                      -H "X-GitHub-Api-Version: 2022-11-28")
+    status=$(status_of "${gh_headers[@]}" "$gh_repo/releases/tags/$tag")
+    case $status in
+        200) echo "GitHub: $tag already released, left alone" ;;
+        404)
+            # Without the tag, GitHub would make one from the default branch.
+            deadline=$((SECONDS + wait_github))
+            while :; do
+                status=$(status_of "${gh_headers[@]}" "$gh_repo/git/ref/tags/$tag")
+                [[ $status == 200 ]] && break
+                [[ $status == 404 ]] || refused GitHub "looking for the tag $tag" "$status" "$needs"
+                if (( SECONDS >= deadline )); then
+                    echo "GitHub: no tag $tag on $GITHUB_OWNER/$repo yet (the push mirror carries it); not released" >&2
+                    exit 1
+                fi
+                echo "GitHub: waiting for the mirror to push $tag"
+                sleep 30
+            done
+            status=$(status_of -X POST "${gh_headers[@]}" --data "$body" "$gh_repo/releases")
+            [[ $status == 201 ]] || refused GitHub "creating the $tag release" "$status" "$needs"
+            echo "GitHub: released $tag"
+            ;;
+        *) refused GitHub "checking for an existing $tag release" "$status" "$needs" ;;
+    esac
+}
+
+# gitea first: it does not wait on the mirror.
+failed=()
+(publish_gitea) || failed+=(gitea)
+(publish_github) || failed+=(GitHub)
+if (( ${#failed[@]} )); then
+    echo "Not released on: ${failed[*]}. Fix the token or the cause above, then re-run" >&2
+    echo "(the side that has it is left alone)." >&2
+    exit 1
+fi

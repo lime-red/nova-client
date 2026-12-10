@@ -7,6 +7,7 @@ and the error just said the directory did not exist, which sends you off looking
 for a missing directory rather than a wrong kind of path.
 """
 
+import os
 import sys
 from pathlib import Path
 
@@ -42,12 +43,14 @@ def test_forward_slash_dos_path_is_also_caught(validator, monkeypatch):
     assert "DOS path" in validator.errors[0].message
 
 
-def test_ordinary_missing_linux_dir_gets_no_dos_hint(validator, monkeypatch):
+def test_ordinary_missing_linux_dir_gets_no_dos_hint(validator, monkeypatch, tmp_path):
     """The hint must not fire for a plain typo, or it becomes noise."""
     monkeypatch.setattr("validator.platform.system", lambda: "Linux")
 
+    # Under tmp_path, so the result never depends on whose machine runs it:
+    # a path under someone else's home can't be checked at all (#65)
     assert validator.validate_directory(
-        "/home/lime/.dosemu/drive_c/bbs/typo", "game_folder", "BRE.015"
+        str(tmp_path / ".dosemu/drive_c/bbs/typo"), "game_folder", "BRE.015"
     ) is False
     assert "DOS path" not in validator.errors[0].message
 
@@ -83,3 +86,21 @@ def test_daemon_defaults_pin_dosemu_term(tmp_path):
     config = daemon._load_config(str(config_file))
 
     assert config["daemon"]["dosemu_term"] == "linux"
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0,
+                    reason="needs POSIX permissions that bind this user")
+def test_a_directory_this_user_cannot_reach_is_reported_not_raised(validator, tmp_path):
+    """#65: a folder above it that can't be entered made exists() raise, and
+    --validate ended in a traceback instead of naming the setting."""
+    locked = tmp_path / "home_of_someone_else"
+    (locked / "bbs").mkdir(parents=True)
+    locked.chmod(0)
+    try:
+        assert validator.validate_directory(
+            str(locked / "bbs"), "game_folder", "BRE.015") is False
+    finally:
+        locked.chmod(0o700)
+    message = validator.errors[0].message
+    assert "cannot be checked" in message
+    assert "BRE.015: game_folder" in message

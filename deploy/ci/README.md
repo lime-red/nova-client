@@ -6,7 +6,7 @@ Pushing a release tag (bare `X.Y.Z`, on main) is the whole release:
 | Job | Runs on | What it does |
 |---|---|---|
 | `gate` | any runner | The tag is `X.Y.Z`, `VERSION` at the tag agrees, the tag is on main, and every "Nova Client Tests" job passed on its commit (`gate.py`, which waits up to 45 min while they still run). |
-| `notes` | any runner | `tools/release.sh <tag>`: the tag's CHANGELOG.md section as the gitea release, then the GitHub one once the push mirror has carried the tag there. |
+| `notes` | any runner | `tools/release.sh <tag>`: the tag's CHANGELOG.md section as the gitea release, then the GitHub one once the push mirror has carried the tag there. Each side is tried even if the other fails; a refused or missing token fails the job, with the reason, but does not stop the deploy. |
 | `deploy` | novahub-hl (`novadeploy`) | Board by board, in the order of `NOVA_DEPLOY_HOSTS`, `ssh nova-deploy@<board> nova-client-deploy <tag>`. The first board that fails stops the rest. |
 
 Dispatch the workflow with a tag to re-run it for an older tag. Set `deploy: false`
@@ -54,9 +54,9 @@ gets there can only move a client between release tags that are on main.
 ## Setting it up
 
 1. lime/ansible: enrol the three boards in `role-nova_client_deploy`. bbs11's
-   NetBox config context sets `nova_client_deploy_owner: eqx`,
-   `nova_client_deploy_checkout: /opt/eqx/nova-client` and
-   `nova_client_deploy_unit: eqx-nova`. Then run `apply_host_config` on each.
+   NetBox config context sets
+   `"nova_client_deploy": {"owner": "eqx", "checkout": "/opt/eqx/nova-client", "unit": "eqx-nova"}`;
+   bbs10 and bbs12 need nothing. Then run `apply_host_config` on each.
 2. Tailnet: tag novahub-hl `tag:nova-deploy`. Add the ssh rule
    `tag:nova-deploy → tag:bbs` as `nova-deploy`, and a tcp:22 grant to match.
 3. On novahub-hl, from any checkout of this repo: `sudo sh deploy/ci/install.sh`.
@@ -81,7 +81,9 @@ gets there can only move a client between release tags that are on main.
    - secret `GH_RELEASE_TOKEN`: a fine-grained GitHub token for
      lime-red/nova-client with Contents: read and write;
    - secret `RELEASE_TOKEN`: only needed if the job's own token is refused when
-     it creates the gitea release.
+     it creates the gitea release. Gitea rejects secret names that start with
+     `GITEA_` or `GITHUB_`; the workflow hands this one to `release.sh` as
+     `GITEA_TOKEN`.
 
 Until the runner exists, `deploy` jobs wait in the queue for `novadeploy`. The
 gate and the notes run regardless.

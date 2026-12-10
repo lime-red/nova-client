@@ -8,6 +8,11 @@ Python-only release, which is the code that had been running in production.
 ## [Unreleased]
 
 ### Fixed
+- **`--validate` names a folder it can't reach instead of crashing** (Python, #65). A
+  `game_folder`, `inbound_dir` or `outbound_dir` under a folder the client's user may not
+  enter (another user's home, say) made Python before 3.14 raise in the existence check,
+  so validation ended in a traceback. It now reports that the directory cannot be checked,
+  naming the league and the setting.
 - **A timed-out or cancelled game run leaves no process behind** (Python, Linux and macOS,
   #32). The kill walked the process tree down from `script`, so a process under dosemu whose
   parent had already exited, reparented to init, was missed and could go on holding the game
@@ -22,7 +27,10 @@ Python-only release, which is the code that had been running in production.
   game runs before restarting it, and rolls back if it does not stay up.
   Nothing in the client itself changes.
 - `tools/release.sh` reads the notes from the tag rather than the working tree,
-  and talks to GitHub's API with `GH_TOKEN` rather than through `gh`.
+  and talks to GitHub's API with `GH_TOKEN` rather than through `gh`. When
+  gitea or GitHub refuses, it prints why and what the token needs. Each side
+  is tried even if the other fails, and the script exits 1 if either did, so
+  the release run shows it.
 
 ## [0.7.2] — 2026-12-09
 
