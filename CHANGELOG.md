@@ -7,6 +7,8 @@ Python-only release, which is the code that had been running in production.
 
 ## [Unreleased]
 
+## [0.7.3] — 2026-12-10
+
 ### Fixed
 - **`--validate` names a folder it can't reach instead of crashing** (Python, #65). A
   `game_folder`, `inbound_dir` or `outbound_dir` under a folder the client's user may not
@@ -31,6 +33,10 @@ Python-only release, which is the code that had been running in production.
   gitea or GitHub refuses, it prints why and what the token needs. Each side
   is tried even if the other fails, and the script exits 1 if either did, so
   the release run shows it.
+
+### Dependencies
+- Python requirements updated: python-dotenv 1.2.4, attrs 26.1.0, multidict 7.2.1,
+  propcache 0.5.4, idna 3.20, aiohappyeyeballs 2.7.1, typing-extensions 4.16.0.
 
 ## [0.7.2] — 2026-12-09
 
