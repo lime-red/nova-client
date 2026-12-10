@@ -81,7 +81,9 @@ gets there can only move a client between release tags that are on main.
    - secret `GH_RELEASE_TOKEN`: a fine-grained GitHub token for
      lime-red/nova-client with Contents: read and write;
    - secret `RELEASE_TOKEN`: only needed if the job's own token is refused when
-     it creates the gitea release.
+     it creates the gitea release. Gitea rejects secret names that start with
+     `GITEA_` or `GITHUB_`; the workflow hands this one to `release.sh` as
+     `GITEA_TOKEN`.
 
 Until the runner exists, `deploy` jobs wait in the queue for `novadeploy`. The
 gate and the notes run regardless.
