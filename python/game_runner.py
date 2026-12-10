@@ -688,26 +688,39 @@ class GameRunner:
 
     @staticmethod
     def _kill_tree(pid: int) -> None:
-        """SIGKILL pid and every process under it.
+        """SIGKILL pid, every process under it, and every process in their sessions.
 
         script(1) runs dosemu in a session of its own, on a pty of its own, so
         neither killing script nor its process group reaches dosemu. All
         dosemu would get is the pty's hangup, which it need not act on, and it
-        would go on holding the game's files after a timeout or shutdown.
+        would go on holding the game's files after a timeout or shutdown. The
+        sessions catch a process whose parent has already exited: it is
+        reparented to init, out of the tree, but it is still in dosemu's
+        session (#32; the hub's runner does the same, lime/nova-hub#97).
         """
-        children: Dict[int, list] = {}
+        parent: Dict[int, int] = {}
+        session: Dict[int, int] = {}
         for stat in Path("/proc").glob("[0-9]*/stat"):
             try:
-                ppid = int(stat.read_text().rsplit(")", 1)[1].split()[1])
+                fields = stat.read_text().rsplit(")", 1)[1].split()
+                child = int(stat.parent.name)
+                parent[child], session[child] = int(fields[1]), int(fields[3])
             except (OSError, IndexError, ValueError):
                 continue
-            children.setdefault(ppid, []).append(int(stat.parent.name))
-        tree, stack = [], [pid]
+        children: Dict[int, list] = {}
+        for child, ppid in parent.items():
+            children.setdefault(ppid, []).append(child)
+        tree, stack = set(), [pid]
         while stack:
             current = stack.pop()
-            tree.append(current)
+            tree.add(current)
             stack.extend(children.get(current, []))
-        for target in tree:
+        # Never our own session: script and a native game each lead their own,
+        # so only a daemon started oddly could share one, and then this would
+        # kill the daemon.
+        sessions = {session[p] for p in tree if p in session} - {os.getsid(0)}
+        targets = tree | {p for p, sid in session.items() if sid in sessions}
+        for target in targets - {os.getpid()}:
             try:
                 os.kill(target, signal.SIGKILL)
             except ProcessLookupError:

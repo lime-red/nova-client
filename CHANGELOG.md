@@ -13,6 +13,11 @@ Python-only release, which is the code that had been running in production.
   enter (another user's home, say) made Python before 3.14 raise in the existence check,
   so validation ended in a traceback. It now reports that the directory cannot be checked,
   naming the league and the setting.
+- **A timed-out or cancelled game run leaves no process behind** (Python, Linux and macOS,
+  #32). The kill walked the process tree down from `script`, so a process under dosemu whose
+  parent had already exited, reparented to init, was missed and could go on holding the game
+  folder. It now also kills every process in the run's sessions, never the daemon's own, as
+  nova-hub's runner does.
 
 ### Changed
 - **A release tag now releases itself** (`.gitea/workflows/release.yml`,
