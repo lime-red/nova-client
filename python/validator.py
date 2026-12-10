@@ -23,6 +23,15 @@ from game_runner import DEFAULT_LOG_DAYS, GameRunner, check_command, is_native
 from nodes_parser import NodesFileParser
 
 
+
+def _exists(path: Path) -> bool:
+    """Path.exists(), with a path this user cannot reach counted as absent.
+    validate_directory reports that case; the checks after it just skip."""
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
 class ValidationError:
     """Represents a single validation error"""
 
@@ -63,7 +72,7 @@ class ClientValidator:
 
     def find_file_case_insensitive(self, directory: Path, filename: str) -> Path | None:
         """Find a file in directory with case-insensitive search"""
-        if not directory.exists():
+        if not _exists(directory):
             return None
 
         filename_lower = filename.lower()
@@ -78,7 +87,21 @@ class ClientValidator:
     def validate_directory(self, dir_path: str, dir_type: str, league_key: str) -> bool:
         """Validate that a directory exists"""
         path = Path(dir_path)
-        if not path.exists():
+        try:
+            exists = path.exists()
+        except OSError as e:
+            # A folder above it that the client's user may not enter. Python
+            # before 3.14 raises here rather than answering False (#65), and a
+            # traceback from --validate says nothing about which setting.
+            self.errors.append(
+                ValidationError(
+                    "Directory",
+                    f"{league_key}: {dir_type} directory cannot be checked: {dir_path}"
+                    f" ({e.strerror or e}) - can this user open every folder on the way to it?"
+                )
+            )
+            return False
+        if not exists:
             hint = ""
             # A DOS path on Linux is the classic misconfiguration: game_folder
             # must be the path the *host* can open (the directory dosemu
@@ -169,7 +192,7 @@ class ClientValidator:
             return
 
         game_folder_path = Path(game_folder)
-        if not game_folder_path.exists():
+        if not _exists(game_folder_path):
             # Already reported by validate_directory
             return
 
