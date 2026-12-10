@@ -7,6 +7,13 @@ Python-only release, which is the code that had been running in production.
 
 ## [Unreleased]
 
+### Fixed
+- **A timed-out or cancelled game run leaves no process behind** (Python, Linux and macOS,
+  #32). The kill walked the process tree down from `script`, so a process under dosemu whose
+  parent had already exited, reparented to init, was missed and could go on holding the game
+  folder. It now also kills every process in the run's sessions, never the daemon's own, as
+  nova-hub's runner does.
+
 ### Changed
 - **A release tag now releases itself** (`.gitea/workflows/release.yml`,
   `deploy/ci/README.md`). Pushing `X.Y.Z` checks that the tests passed on the
