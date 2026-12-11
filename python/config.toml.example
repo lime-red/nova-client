@@ -30,6 +30,11 @@ maintenance_timeout = 300         # max seconds to wait for game maintenance to 
 # run. This applies to every league unless the league sets its
 # own run_maintenance_on_download (see the Immortal Barons example below).
 run_maintenance_on_download = true
+# BRE and FE: every recon_request_interval minutes, run "<game> REQUEST" in each
+# league, which asks every board for a recon. The next maintenance sends it.
+# Off unless set; a league's own recon_request overrides this.
+recon_request = false
+recon_request_interval = 360      # minutes
 
 # Linux-only: dosemu configuration
 dosemu_path = "/usr/bin/dosemu"

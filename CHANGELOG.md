@@ -7,6 +7,16 @@ Python-only release, which is the code that had been running in production.
 
 ## [Unreleased]
 
+### Added
+- **The daemon can ask every board for a recon on a timer** (Python, hub #185). With
+  `[daemon] recon_request = true`, each BRE and FE league runs `BRE REQUEST` / `FE REQUEST`
+  every `recon_request_interval` minutes (default 360), under the same locks as maintenance.
+  The game queues a Recon Request to every board, and the next PLANETARY sends it. This was
+  checked on scratch copies of both games: the REQUEST run writes nothing, and the PLANETARY
+  after it sends a Recon Request that a PLANETARY alone does not. It is off by default; a
+  league's own `recon_request` overrides it. The answers give the hub a turnaround measure
+  for every board, whether or not anyone is playing.
+
 ## [0.7.3] — 2026-12-10
 
 ### Fixed

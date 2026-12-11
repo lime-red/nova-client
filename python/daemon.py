@@ -42,6 +42,13 @@ from game_runner import DEFAULT_LOG_DAYS, GameRunner, GameRunResult
 
 LOG_PRUNE_EVERY = 3600  # seconds
 
+# The games a recon request applies to. BRE and FE answer "<game> REQUEST" by
+# queueing a Recon Request to every board (with a Recon Update and Config
+# Update); it writes nothing itself, and the next PLANETARY sends it. Tried
+# on a scratch copy of each, 2026-12-11. Immortal Barons has no such command.
+RECON_REQUEST_GAMES = {"BRE", "FE"}
+DEFAULT_RECON_REQUEST_INTERVAL = 360  # minutes
+
 
 class NovaDaemon:
     """
@@ -67,6 +74,7 @@ class NovaDaemon:
         # Timing state
         self._last_sync: Optional[datetime] = None
         self._last_maintenance: Optional[datetime] = None
+        self._last_request: Optional[datetime] = None
         self._last_log_prune: Optional[float] = None
 
         # One token for every sync until it expires or the hub refuses it,
@@ -124,14 +132,26 @@ class NovaDaemon:
             raise ValueError(f"daemon.log_days must be a whole number of days (0 keeps all), got {log_days!r}")
         # Drive letter -> host directory, mapped with lredir for maintenance
         daemon.setdefault("dosemu_drives", {})
+        # Ask every board for a recon now and then, so each board's game is
+        # heard from (and its turnaround measured) without waiting on players.
+        # Off unless asked for; a league can override recon_request either way.
+        daemon.setdefault("recon_request", False)
+        interval = daemon.setdefault("recon_request_interval", DEFAULT_RECON_REQUEST_INTERVAL)
+        if isinstance(interval, bool) or not isinstance(interval, int) or interval < 1:
+            raise ValueError("daemon.recon_request_interval must be a whole number of minutes "
+                             f"(1 or more), got {interval!r}")
+        args = daemon.setdefault("recon_request_args", "REQUEST")
+        if not isinstance(args, str) or not args.strip():
+            raise ValueError(f"daemon.recon_request_args must be a command line, got {args!r}")
 
-        for key, value in [("daemon", daemon.get("run_maintenance_on_download"))] + [
-            (f"leagues.{game_type}.{league_id}", league_config.get("run_maintenance_on_download"))
-            for game_type, leagues in config.get("leagues", {}).items()
-            for league_id, league_config in leagues.items()
-        ]:
-            if value is not None and not isinstance(value, bool):
-                raise ValueError(f"{key}.run_maintenance_on_download must be true or false, got {value!r}")
+        for setting in ("run_maintenance_on_download", "recon_request"):
+            for key, value in [("daemon", daemon.get(setting))] + [
+                (f"leagues.{game_type}.{league_id}", league_config.get(setting))
+                for game_type, leagues in config.get("leagues", {}).items()
+                for league_id, league_config in leagues.items()
+            ]:
+                if value is not None and not isinstance(value, bool):
+                    raise ValueError(f"{key}.{setting} must be true or false, got {value!r}")
 
         return config
 
@@ -158,6 +178,9 @@ class NovaDaemon:
 
         daemon_config = self.config["daemon"]
         sync_interval = daemon_config["sync_interval"]
+        if self._requesting():
+            self.log("INFO", f"Recon request every {daemon_config['recon_request_interval']} min: "
+                             f"{', '.join(sorted(self._requesting()))}")
         maintenance_interval = daemon_config["maintenance_interval"]
 
         self.log("INFO", f"Sync interval: {sync_interval}s")
@@ -229,6 +252,9 @@ class NovaDaemon:
                 elif self._last_sync:
                     # First maintenance after first sync
                     await self._run_scheduled_maintenance()
+
+                if self._request_due(datetime.now()):
+                    await self._run_recon_requests()
 
             except Exception as e:
                 self.log("ERROR", f"Error in main loop: {e}")
@@ -360,6 +386,46 @@ class NovaDaemon:
             for league_id, league_config in game_leagues.items()
             if league_config.get("enabled", True) and league_config.get("game_folder")
         }
+
+    def _requesting(self) -> Dict[str, dict]:
+        """The maintained BRE and FE leagues that send a recon request: the
+        league's own recon_request, else [daemon]'s."""
+        default = self.config["daemon"].get("recon_request", False)
+        return {
+            key: league_config for key, league_config in self._maintained().items()
+            if key.split("_", 1)[0].upper() in RECON_REQUEST_GAMES
+            and league_config.get("recon_request", default)
+        }
+
+    def _request_due(self, now: datetime) -> bool:
+        """The first request goes after the first maintenance, then one every
+        recon_request_interval minutes. Not tied to the maintenance schedule:
+        the next maintenance, whenever it runs, sends what a request queued."""
+        if self._last_maintenance is None or not self._requesting():
+            return False
+        if self._last_request is None:
+            return True
+        interval = timedelta(minutes=self.config["daemon"]["recon_request_interval"])
+        return now - self._last_request >= interval
+
+    async def _run_recon_requests(self):
+        """Queue a recon request in each league that sends one."""
+        if not await self._hold_lock():
+            return
+        try:
+            daemon = self.config["daemon"]
+            timeout = daemon.get("maintenance_timeout", 300)
+            for key, league_config in self._requesting().items():
+                game_type, league_id = key.split("_", 1)
+                result = await self.game_runner.run_maintenance(
+                    game_type, league_id, league_config, timeout,
+                    args=daemon["recon_request_args"], what="recon request")
+                if not result.success:
+                    self.stats["errors"] += 1
+            # Also after a failure: retrying every 10 s would not help.
+            self._last_request = datetime.now()
+        finally:
+            self._lock.release()
 
     def _due_on_download(self, synced: dict) -> Set[str]:
         """The leagues a sync downloaded packets for that run maintenance when
