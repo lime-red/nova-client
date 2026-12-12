@@ -124,6 +124,11 @@ class NovaDaemon:
             raise ValueError(f"daemon.log_days must be a whole number of days (0 keeps all), got {log_days!r}")
         # Drive letter -> host directory, mapped with lredir for maintenance
         daemon.setdefault("dosemu_drives", {})
+        # A file shared by every daemon on the host: their game runs take it in
+        # turn (#78). Unset, each daemon only queues its own runs.
+        lock = daemon.get("maintenance_lock")
+        if lock is not None and (not isinstance(lock, str) or not lock.strip()):
+            raise ValueError(f"daemon.maintenance_lock must be a file path, got {lock!r}")
 
         for key, value in [("daemon", daemon.get("run_maintenance_on_download"))] + [
             (f"leagues.{game_type}.{league_id}", league_config.get("run_maintenance_on_download"))

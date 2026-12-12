@@ -52,6 +52,14 @@ log_dir = "./logs"
 # are deleted, checked at most once an hour; 0 keeps them all.
 log_days = 30
 
+# Several daemons on one host - a local league, where the BBS runs a copy of
+# the game per client ID, each copy with its own config and daemon - would
+# otherwise run their games side by side, up to one dosemu each. Point every
+# one of them at the same file and they take turns, one game run at a time
+# across the host, as one daemon's leagues already do. Every daemon's user
+# must be able to open it for writing. Unset, nothing is shared.
+# maintenance_lock = "/run/lock/nova-maint.lock"
+
 # Define your leagues here
 # BBS ID is assigned per league and should match what's configured in the hub admin interface
 

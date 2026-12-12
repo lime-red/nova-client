@@ -65,6 +65,51 @@ async def game_folder_lock(game_folder: Path, log: Callable[[str, str], None]):
         os.close(fd)  # releases the lock
 
 
+# [daemon] maintenance_lock: one file every daemon on a host can share, so
+# that several daemons (a local league: one BBS, a client ID per copy of the
+# game, #78) run their games one at a time, as one daemon's leagues already
+# do. Unset, nothing is taken. How often a waiting run tries again.
+HOST_LOCK_POLL_SECONDS = 0.5
+
+
+def _try_lock(fd: int) -> bool:
+    """Take an exclusive lock on fd without waiting; False if it is held."""
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    except OSError:
+        return False
+    return True
+
+
+@contextlib.asynccontextmanager
+async def host_maintenance_lock(path: Optional[str], log: Callable[[str, str], None], what: str):
+    """Hold [daemon] maintenance_lock for the duration, waiting as long as
+    it takes another daemon to let it go. Polled, not a blocking flock in a
+    thread, so a shutdown can cancel the wait.
+
+    Unlike NOVARUN.LCK this is a guard, not information: a lock that can't be
+    opened stops the run (logged), rather than letting it add to the load the
+    setting exists to cap."""
+    if not path:
+        yield
+        return
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o664)
+    try:
+        if not _try_lock(fd):
+            log("INFO", f"{what}: waiting for the host maintenance lock {path} (another daemon's run)")
+            started = time.monotonic()
+            while not _try_lock(fd):
+                await asyncio.sleep(HOST_LOCK_POLL_SECONDS)
+            log("INFO", f"{what}: took the host maintenance lock after {time.monotonic() - started:.0f}s")
+        yield
+    finally:
+        os.close(fd)  # releases the lock
+
+
 # cmd.exe (Windows) and COMMAND.COM (the batch file under dosemu) give these
 # a meaning of their own: chaining, redirection, variables. None belongs in a
 # game command or its arguments, and a line break would end the batch line.
@@ -303,7 +348,10 @@ class GameRunner:
                 self.log("INFO", f"Starting {game_type} {league_id} maintenance: {full_command}")
 
             try:
-                async with game_folder_lock(game_folder_path, self.log):
+                async with host_maintenance_lock(
+                    self.config.get("daemon", {}).get("maintenance_lock"), self.log,
+                    f"{game_type} {league_id}",
+                ), game_folder_lock(game_folder_path, self.log):
                     if self.is_windows:
                         result = await self._run_windows(
                             game_folder_path, game_command, maintenance_args, timeout
