@@ -15,6 +15,16 @@ default, so a board that upgrades starts sending it with no config change; set
 spec is unchanged.
 
 ### Added
+- **`[daemon] maintenance_lock`: daemons on one host can take turns** (Python, #78).
+  Each daemon already runs its own leagues' games one at a time. Several daemons on one
+  host would run theirs side by side, one dosemu each. That's the setup for a local
+  league, where the BBS runs a copy of the game per client ID with a config and daemon
+  for each. Point them all at the same file, e.g. `/run/lock/nova-maint.lock`, and game
+  runs across the host go one at a time. A run that has to wait logs that it is waiting
+  and how long it waited, and the wait doesn't count towards `maintenance_timeout`. Unset
+  (the default), nothing changes. `--validate` checks the file can be opened for writing.
+  A run that can't open it doesn't start, since running anyway would add the load the
+  setting is there to cap.
 - **The daemon asks every board for a recon once a day** (Python and PowerShell, hub
   #273, #185). Each BRE and FE league runs `BRE REQUEST` / `FE REQUEST` every
   `recon_request_interval` minutes (default 1440), under the same locks as maintenance,

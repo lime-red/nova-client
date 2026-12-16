@@ -83,10 +83,28 @@ jobs:
       # ICU, below, comes from apt.
       - name: Install PowerShell
         run: |
+          # From our Nexus (bre-media, anonymous read), with GitHub as the
+          # fallback for when Nexus is down: a dropped GitHub download once
+          # failed main (#85). Either way the tarball must match the sha256
+          # GitHub publishes for it (the release's hashes.sha256). To move to a
+          # new version, upload its tarball to bre-media/ci/powershell/ first
+          # and change both lines.
           PWSH_VERSION=7.6.6
+          PWSH_SHA256=ddbc4a2d113bbd46d283cfedcbcd117a70caefd7673f41f2b4e0000badf103bc
+          tgz="powershell-${PWSH_VERSION}-linux-x64.tar.gz"
           mkdir -p "$HOME/.local/opt/pwsh" "$HOME/.local/bin"
-          curl -fsSL -o /tmp/pwsh.tgz \
-            "https://github.com/PowerShell/PowerShell/releases/download/v${PWSH_VERSION}/powershell-${PWSH_VERSION}-linux-x64.tar.gz"
+          got=""
+          for url in \
+              "http://nexus-hl.villa.local:8081/repository/bre-media/ci/powershell/$tgz" \
+              "https://github.com/PowerShell/PowerShell/releases/download/v${PWSH_VERSION}/$tgz"; do
+            if curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 -o /tmp/pwsh.tgz "$url" \
+                && echo "$PWSH_SHA256  /tmp/pwsh.tgz" | sha256sum -c --quiet -; then
+              got=$url; break
+            fi
+            echo "::warning::PowerShell from $url failed (download or sha256)"
+          done
+          [ -n "$got" ] || { echo "no good PowerShell $PWSH_VERSION tarball anywhere" >&2; exit 1; }
+          echo "PowerShell $PWSH_VERSION from $got"
           tar -xzf /tmp/pwsh.tgz -C "$HOME/.local/opt/pwsh"
           chmod +x "$HOME/.local/opt/pwsh/pwsh"
           ln -sf "$HOME/.local/opt/pwsh/pwsh" "$HOME/.local/bin/pwsh"
