@@ -77,6 +77,9 @@ jobs:
           base=$(/tmp/nonroot-venv/bin/python -c 'import sys; print(sys.base_prefix)')
           d=$base; while [ "$d" != / ]; do chmod o+rx "$d"; d=$(dirname "$d"); done
           chmod -R o+rX "$base"
+          # nobody owns its copy, as a board's user owns its checkout: tests
+          # that leave metrics_file at its default write metrics.json there.
+          chown -R 65534:65534 /tmp/nonroot-src
           cd /tmp/nonroot-src/python
           # setpriv keeps root's environment; pytest names its temp folder
           # after USER/LOGNAME, so they must say nobody too.
