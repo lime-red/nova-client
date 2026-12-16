@@ -59,6 +59,27 @@ jobs:
       - name: Run tests
         run: pytest
 
+      - name: Run tests as a user who is not root
+        # The job runs as root, which skips the tests that need permissions
+        # to bind, such as a game folder behind a folder the client can't
+        # enter (#88). So run the suite again as nobody, and fail if those
+        # tests were skipped anyway.
+        run: |
+          if [ "$(id -u)" != 0 ]; then echo "not root: the step above ran them"; exit 0; fi
+          # nobody must reach the checkout and the venv's Python, wherever
+          # setup-python and uv put them; read and traverse only.
+          py=$(readlink -f ../.venv/bin/python)
+          for d in "$PWD" "$py"; do
+            while [ "$d" != / ]; do chmod o+rx "$d" 2>/dev/null || true; d=$(dirname "$d"); done
+          done
+          chmod -R o+rX .. "$(dirname "$(dirname "$py")")"
+          setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp \
+            ../.venv/bin/python -m pytest -p no:cacheprovider -rs 2>&1 | tee /tmp/nonroot.log
+          [ "${PIPESTATUS[0]}" = 0 ]
+          if grep -q "SKIPPED.*POSIX permissions" /tmp/nonroot.log; then
+            echo "the permission tests were skipped as nobody too" >&2; exit 1
+          fi
+
   powershell:
     runs-on: ubuntu-latest
     steps:

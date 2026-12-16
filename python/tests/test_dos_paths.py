@@ -102,5 +102,22 @@ def test_a_directory_this_user_cannot_reach_is_reported_not_raised(validator, tm
     finally:
         locked.chmod(0o700)
     message = validator.errors[0].message
-    assert "cannot be checked" in message
+    # Before 3.14 exists() raises and the error names the OS reason; from 3.14
+    # it answers False and the message names both causes (#88). Either way it
+    # points at the folders on the way.
+    assert "open every folder on the way to it" in message
     assert "BRE.015: game_folder" in message
+
+
+@pytest.mark.parametrize("root, says", [
+    (True, "directory does not exist:"),
+    (False, "directory not found or not accessible:"),
+])
+def test_a_missing_directory_is_named_by_who_is_asking(validator, tmp_path, monkeypatch,
+                                                      root, says):
+    """#88: only root can be sure a folder it can't see is not there."""
+    monkeypatch.setattr("validator._running_as_root", lambda: root)
+    monkeypatch.setattr("validator.platform.system", lambda: "Linux")
+    assert validator.validate_directory(
+        str(tmp_path / "nope"), "game_folder", "BRE.015") is False
+    assert says in validator.errors[0].message

@@ -32,6 +32,13 @@ def _exists(path: Path) -> bool:
     except OSError:
         return False
 
+
+def _running_as_root() -> bool:
+    """True only for POSIX root. Windows has no euid; treat it as a user who
+    may be refused a folder."""
+    geteuid = getattr(os, "geteuid", None)
+    return geteuid is not None and geteuid() == 0
+
 class ValidationError:
     """Represents a single validation error"""
 
@@ -115,11 +122,21 @@ class ClientValidator:
                     " presents as C: (e.g. /home/you/.dosemu/drive_c/bbs/...)"
                     " and put the DOS spelling in game_dos_path."
                 )
-            self.errors.append(
-                ValidationError(
-                    "Directory",
-                    f"{league_key}: {dir_type} directory does not exist: {dir_path}{hint}"
+            if _running_as_root():
+                # root opens every folder, so False here really is "not there".
+                problem = f"directory does not exist: {dir_path}"
+            else:
+                # From Python 3.14 exists() answers False, not PermissionError,
+                # when a folder on the way can't be entered (#88), and the two
+                # can't be told apart without second-guessing the filesystem.
+                # So name both.
+                problem = (
+                    f"directory not found or not accessible: {dir_path}"
+                    " - check that it exists and that this user can open every"
+                    " folder on the way to it"
                 )
+            self.errors.append(
+                ValidationError("Directory", f"{league_key}: {dir_type} {problem}{hint}")
             )
             return False
         if not path.is_dir():
