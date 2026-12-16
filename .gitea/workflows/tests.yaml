@@ -78,7 +78,9 @@ jobs:
           d=$base; while [ "$d" != / ]; do chmod o+rx "$d"; d=$(dirname "$d"); done
           chmod -R o+rX "$base"
           cd /tmp/nonroot-src/python
-          setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp \
+          # setpriv keeps root's environment; pytest names its temp folder
+          # after USER/LOGNAME, so they must say nobody too.
+          setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp USER=nobody LOGNAME=nobody \
             /tmp/nonroot-venv/bin/python -m pytest -p no:cacheprovider -rs 2>&1 | tee /tmp/nonroot.log
           [ "${PIPESTATUS[0]}" = 0 ]
           if grep -q "SKIPPED.*POSIX permissions" /tmp/nonroot.log; then
