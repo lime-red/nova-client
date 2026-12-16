@@ -84,7 +84,7 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$Script:NovaClientVersion = '0.7.3'
+$Script:NovaClientVersion = '0.8.0'
 $Script:UserAgent = "nova-client-ps/$Script:NovaClientVersion (PS7)"
 $Script:RuntimeLabel = 'PowerShell 7'
 

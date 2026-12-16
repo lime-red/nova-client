@@ -7,6 +7,13 @@ Python-only release, which is the code that had been running in production.
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-12-16
+
+Every board's recon now reaches the others daily (hub #273). The recon request is on by
+default, so a board that upgrades starts sending it with no config change; set
+`[daemon] recon_request = false` to opt out. Works against any hub 0.7.3 did; the vendored
+spec is unchanged.
+
 ### Added
 - **The daemon asks every board for a recon once a day** (Python and PowerShell, hub
   #273, #185). Each BRE and FE league runs `BRE REQUEST` / `FE REQUEST` every
