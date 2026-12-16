@@ -47,7 +47,7 @@ LOG_PRUNE_EVERY = 3600  # seconds
 # Update); it writes nothing itself, and the next PLANETARY sends it. Tried
 # on a scratch copy of each, 2026-12-11. Immortal Barons has no such command.
 RECON_REQUEST_GAMES = {"BRE", "FE"}
-DEFAULT_RECON_REQUEST_INTERVAL = 360  # minutes
+DEFAULT_RECON_REQUEST_INTERVAL = 1440  # minutes: daily, as eots and Tentacle do
 
 
 class NovaDaemon:
@@ -132,10 +132,11 @@ class NovaDaemon:
             raise ValueError(f"daemon.log_days must be a whole number of days (0 keeps all), got {log_days!r}")
         # Drive letter -> host directory, mapped with lredir for maintenance
         daemon.setdefault("dosemu_drives", {})
-        # Ask every board for a recon now and then, so each board's game is
-        # heard from (and its turnaround measured) without waiting on players.
-        # Off unless asked for; a league can override recon_request either way.
-        daemon.setdefault("recon_request", False)
+        # Ask every board for a recon now and then. On by default: a board
+        # sends its own Recon Update to the others only with a REQUEST, a reset
+        # or FE's 4-day Time Check, so boards that never ask go stale to each
+        # other (hub #273). A league can override recon_request either way.
+        daemon.setdefault("recon_request", True)
         interval = daemon.setdefault("recon_request_interval", DEFAULT_RECON_REQUEST_INTERVAL)
         if isinstance(interval, bool) or not isinstance(interval, int) or interval < 1:
             raise ValueError("daemon.recon_request_interval must be a whole number of minutes "
@@ -390,7 +391,7 @@ class NovaDaemon:
     def _requesting(self) -> Dict[str, dict]:
         """The maintained BRE and FE leagues that send a recon request: the
         league's own recon_request, else [daemon]'s."""
-        default = self.config["daemon"].get("recon_request", False)
+        default = self.config["daemon"].get("recon_request", True)
         return {
             key: league_config for key, league_config in self._maintained().items()
             if key.split("_", 1)[0].upper() in RECON_REQUEST_GAMES

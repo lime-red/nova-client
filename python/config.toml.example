@@ -32,9 +32,11 @@ maintenance_timeout = 300         # max seconds to wait for game maintenance to 
 run_maintenance_on_download = true
 # BRE and FE: every recon_request_interval minutes, run "<game> REQUEST" in each
 # league, which asks every board for a recon. The next maintenance sends it.
-# Off unless set; a league's own recon_request overrides this.
-recon_request = false
-recon_request_interval = 360      # minutes
+# A board's own recon reaches the other boards only this way (or at a reset
+# or FE's 4-day Time Check), so leave it on. A league's own recon_request
+# overrides this.
+recon_request = true
+recon_request_interval = 1440     # minutes (daily)
 
 # Linux-only: dosemu configuration
 dosemu_path = "/usr/bin/dosemu"

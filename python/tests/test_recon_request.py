@@ -1,4 +1,4 @@
-"""The daemon's timed recon request (hub #185): BRE and FE only, opt-in,
+"""The daemon's timed recon request (hub #185, #273): BRE and FE only, on by default,
 under the same locks as maintenance, every recon_request_interval minutes."""
 import asyncio
 import sys
@@ -31,10 +31,15 @@ def _daemon(tmp_path, **kw):
     return daemon_module.NovaDaemon(str(_config(tmp_path, **kw)))
 
 
-def test_off_by_default(tmp_path):
+def test_on_and_daily_by_default(tmp_path):
     d = _daemon(tmp_path)
-    assert d.config["daemon"]["recon_request"] is False
-    assert d.config["daemon"]["recon_request_interval"] == 360
+    assert d.config["daemon"]["recon_request"] is True
+    assert d.config["daemon"]["recon_request_interval"] == 1440
+    assert set(d._requesting()) == {"BRE_015", "FE_015"}
+
+
+def test_off_asks_nowhere(tmp_path):
+    d = _daemon(tmp_path, daemon_extra="recon_request = false")
     assert d._requesting() == {}
     d._last_maintenance = datetime.now()
     assert not d._request_due(datetime.now())
@@ -49,7 +54,7 @@ def test_a_league_overrides_the_daemon_either_way(tmp_path):
     d = _daemon(tmp_path, daemon_extra="recon_request = true")
     d.config["leagues"]["FE"]["015"]["recon_request"] = False
     assert set(d._requesting()) == {"BRE_015"}
-    off = _daemon(tmp_path)
+    off = _daemon(tmp_path, daemon_extra="recon_request = false")
     off.config["leagues"]["FE"]["015"]["recon_request"] = True
     assert set(off._requesting()) == {"FE_015"}
 

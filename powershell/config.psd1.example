@@ -88,6 +88,15 @@
         # It applies to every league unless the league sets its own
         # RunMaintenanceOnDownload (see the Immortal Barons example below).
         RunMaintenanceOnDownload = $true
+
+        # BRE and FE: once every ReconRequestIntervalMinutes, run "<game> REQUEST"
+        # in each league. It asks every board for a recon and sends them this
+        # board's own; the next maintenance (PLANETARY) sends what it queued.
+        # Without it, the other boards see this board's recon only at a reset
+        # or, in FE, the 4-day Time Check. A league's own ReconRequest
+        # overrides this. Immortal Barons is never asked.
+        ReconRequest                = $true
+        ReconRequestIntervalMinutes = 1440
     }
 
     # One entry per league you are a member of. Add as many as you like.

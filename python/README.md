@@ -105,8 +105,8 @@ sync_interval = 120               # Seconds between hub syncs
 maintenance_interval = 600        # Seconds between scheduled maintenance
 maintenance_timeout = 300         # Max seconds for game execution
 run_maintenance_on_download = true # unless a league sets its own (below)
-recon_request = false             # BRE/FE: ask every board for a recon now and then
-recon_request_interval = 360      # minutes between recon requests
+recon_request = true              # BRE/FE: ask every board for a recon daily
+recon_request_interval = 1440     # minutes between recon requests
 
 # Linux dosemu settings
 dosemu_path = "/usr/bin/dosemu"
@@ -135,13 +135,14 @@ run_maintenance_on_download = false
 ```
 
 `recon_request` makes the daemon run `BRE REQUEST` / `FE REQUEST` in each BRE
-and FE league every `recon_request_interval` minutes (default 360), starting
+and FE league every `recon_request_interval` minutes (default 1440, daily), starting
 after the first maintenance. The game then asks every board in the league for
 a recon. The command writes no packet itself: it queues the request, and the
 next maintenance (PLANETARY) sends it, so requests need not line up with
-`maintenance_interval`. The answers keep every board's game heard from, and
-give the hub a turnaround measure that does not depend on players. It is off
-by default. A league can set its own `recon_request` in
+`maintenance_interval`. The request also carries this board's own Recon
+Update to every board. Without it, a board's recon reaches the others only at
+a reset or, in FE, the 4-day Time Check, so their score and Recon screens show
+it days old (hub #273). It is on by default. A league can set its own `recon_request` in
 `[leagues.<game>.<id>]` to opt in or out. Immortal Barons has no such command
 and is never asked. `recon_request_args` (default `"REQUEST"`) is what the
 game is run with.
