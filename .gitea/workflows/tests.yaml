@@ -66,15 +66,20 @@ jobs:
         # tests were skipped anyway.
         run: |
           if [ "$(id -u)" != 0 ]; then echo "not root: the step above ran them"; exit 0; fi
-          # nobody must reach the checkout and the venv's Python, wherever
-          # setup-python and uv put them; read and traverse only.
-          py=$(readlink -f ../.venv/bin/python)
-          for d in "$PWD" "$py"; do
-            while [ "$d" != / ]; do chmod o+rx "$d" 2>/dev/null || true; d=$(dirname "$d"); done
-          done
-          chmod -R o+rX .. "$(dirname "$(dirname "$py")")"
+          # A venv of its own with real copies, not links into root's uv
+          # cache (which nobody can't read: pytest became an empty namespace
+          # package), and a copy of the checkout, both world-readable. The
+          # base interpreter must be reachable too, wherever it lives.
+          umask 022
+          cp -r .. /tmp/nonroot-src && rm -rf /tmp/nonroot-src/.venv
+          (cd /tmp/nonroot-src && UV_PROJECT_ENVIRONMENT=/tmp/nonroot-venv \
+            uv sync --locked --link-mode=copy -q --python ${{ matrix.python }})
+          base=$(/tmp/nonroot-venv/bin/python -c 'import sys; print(sys.base_prefix)')
+          d=$base; while [ "$d" != / ]; do chmod o+rx "$d"; d=$(dirname "$d"); done
+          chmod -R o+rX "$base"
+          cd /tmp/nonroot-src/python
           setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp \
-            ../.venv/bin/python -m pytest -p no:cacheprovider -rs 2>&1 | tee /tmp/nonroot.log
+            /tmp/nonroot-venv/bin/python -m pytest -p no:cacheprovider -rs 2>&1 | tee /tmp/nonroot.log
           [ "${PIPESTATUS[0]}" = 0 ]
           if grep -q "SKIPPED.*POSIX permissions" /tmp/nonroot.log; then
             echo "the permission tests were skipped as nobody too" >&2; exit 1
