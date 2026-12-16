@@ -1007,6 +1007,66 @@ Describe 'Nova Client <_.Name>' -ForEach $Targets {
             $output | Should -Not -Match 'BRE_556: \d+ file\(s\) still in inbound'
         }
 
+        It 'sends a recon request after the first maintenance (#76, hub #273)' {
+            $jobShell = $_.Shell
+            $jobScript = $_.Script
+            $jobConfig = $Script:Ws.Config
+            $job = Start-Job -ScriptBlock {
+                & $using:jobShell -NoProfile -ExecutionPolicy Bypass `
+                    -File $using:jobScript -Config $using:jobConfig -Daemon
+            }
+            try {
+                Start-Sleep -Seconds 8
+                $output = (Receive-Job $job) | Out-String
+            }
+            finally {
+                Stop-Job $job -ErrorAction SilentlyContinue
+                Remove-Job $job -Force -ErrorAction SilentlyContinue
+            }
+            $output | Should -Match 'Recon request every 1440 min: BRE_555'
+            $output | Should -Match 'Running recon request: BRE REQUEST'
+            # Once: the next is a day away
+            ([regex]::Matches($output, 'Running recon request')).Count | Should -Be 1
+            $output | Should -Not -Match 'Daemon cycle error'
+        }
+
+        It 'sends no recon request when the league turns it off' {
+            (Get-Content $Script:Ws.Config -Raw).Replace(
+                "GameFolder  = '", "ReconRequest = `$false`n            GameFolder  = '") |
+                Set-Content $Script:Ws.Config
+            $jobShell = $_.Shell
+            $jobScript = $_.Script
+            $jobConfig = $Script:Ws.Config
+            $job = Start-Job -ScriptBlock {
+                & $using:jobShell -NoProfile -ExecutionPolicy Bypass `
+                    -File $using:jobScript -Config $using:jobConfig -Daemon
+            }
+            try {
+                Start-Sleep -Seconds 8
+                $output = (Receive-Job $job) | Out-String
+            }
+            finally {
+                Stop-Job $job -ErrorAction SilentlyContinue
+                Remove-Job $job -Force -ErrorAction SilentlyContinue
+            }
+            $output | Should -Match 'Running maintenance: BRE PLANETARY'
+            $output | Should -Not -Match 'recon request'
+        }
+
+        It 'refuses recon request settings of the wrong kind' {
+            (Get-Content $Script:Ws.Config -Raw).Replace(
+                'RunMaintenanceOnDownload   = $false',
+                "RunMaintenanceOnDownload   = `$false`n        ReconRequest = 'yes'`n        ReconRequestIntervalMinutes = 0`n        ReconRequestArgs = 'REQUEST & del *'").Replace(
+                "GameFolder  = '", "ReconRequest = 1`n            GameFolder  = '") |
+                Set-Content $Script:Ws.Config
+            $r = Invoke-Client -Target $_ -ConfigPath $Script:Ws.Config -ClientArgs @('-Validate')
+            $r.ExitCode | Should -Be 2
+            $r.Output | Should -Match 'Daemon.ReconRequest must be'
+            $r.Output | Should -Match 'Daemon.ReconRequestIntervalMinutes must be'
+            $r.Output | Should -Match 'Daemon.ReconRequestArgs holds'
+            $r.Output | Should -Match 'BRE_555: ReconRequest must be'
+        }
+
         It 'refuses a RunMaintenanceOnDownload that is not $true or $false' {
             (Get-Content $Script:Ws.Config -Raw).Replace(
                 "GameFolder  = '", "RunMaintenanceOnDownload = 'no'`n            GameFolder  = '") |

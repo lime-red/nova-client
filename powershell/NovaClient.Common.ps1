@@ -298,6 +298,8 @@ function Get-NovaLeagues {
             MaintenanceArgs = Get-NovaSetting $league 'MaintenanceArgs' $defaultArgs
             # $null: Daemon.RunMaintenanceOnDownload applies
             RunMaintenanceOnDownload = Get-NovaSetting $league 'RunMaintenanceOnDownload'
+            # $null: Daemon.ReconRequest applies
+            ReconRequest    = Get-NovaSetting $league 'ReconRequest'
         }
     }
     return $result
@@ -1251,11 +1253,14 @@ function Invoke-NovaGameMaintenance {
 
         The game must run with the game folder as its working directory; it
         cannot be invoked by full path.
+
+        -Arguments runs the game with those instead of MaintenanceArgs (the
+        daemon's recon request: "REQUEST"); -What is what the log calls the run.
     #>
-    param($League, [int] $TimeoutSeconds = 300)
+    param($League, [int] $TimeoutSeconds = 300, [string] $Arguments, [string] $What = 'maintenance')
 
     if (-not $League.GameFolder) {
-        Write-NovaLog WARN "No GameFolder configured for $($League.Key); skipping maintenance"
+        Write-NovaLog WARN "No GameFolder configured for $($League.Key); skipping $What"
         return $false
     }
     if (-not (Test-Path -LiteralPath $League.GameFolder)) {
@@ -1263,12 +1268,15 @@ function Invoke-NovaGameMaintenance {
         return $false
     }
 
-    $command = '{0} {1}' -f $League.GameCommand, $League.MaintenanceArgs
+    $gameArgs = if ($PSBoundParameters.ContainsKey('Arguments')) { $Arguments } else { $League.MaintenanceArgs }
+    $command = '{0} {1}' -f $League.GameCommand, $gameArgs
     if ($command -match $Script:UnsafeCommandPattern) {
         Write-NovaLog ERROR "Not running '$command': it holds a character cmd.exe would act on" $League.Key
         return $false
     }
-    Write-NovaLog INFO "Running maintenance: $command (in $($League.GameFolder))" $League.Key
+    # "Maintenance complete", "Recon request failed": the old wording, kept
+    $label = $What.Substring(0, 1).ToUpperInvariant() + $What.Substring(1)
+    Write-NovaLog INFO "Running ${What}: $command (in $($League.GameFolder))" $League.Key
 
     $process = $null
     try {
@@ -1283,7 +1291,7 @@ function Invoke-NovaGameMaintenance {
     }
 
     if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
-        Write-NovaLog ERROR "Maintenance timed out after ${TimeoutSeconds}s; killing process tree" $League.Key
+        Write-NovaLog ERROR "$label timed out after ${TimeoutSeconds}s; killing process tree" $League.Key
         # /T is the important part: cmd.exe is the child, the game is the
         # grandchild, and killing only the direct child leaves the game running
         # and holding its data files open.
@@ -1294,11 +1302,11 @@ function Invoke-NovaGameMaintenance {
     $process.Refresh()
     $exitCode = $process.ExitCode
     if ($exitCode -eq 0) {
-        Write-NovaLog INFO "Maintenance complete: $command" $League.Key
+        Write-NovaLog INFO "$label complete: $command" $League.Key
         return $true
     }
 
-    Write-NovaLog ERROR "Maintenance failed: $command exited $exitCode" $League.Key
+    Write-NovaLog ERROR "$label failed: $command exited $exitCode" $League.Key
     return $false
 }
 
@@ -1336,6 +1344,46 @@ function Test-NovaMaintenanceOnDownload {
 
     if ($null -ne $League.RunMaintenanceOnDownload) { return [bool]$League.RunMaintenanceOnDownload }
     return [bool](Get-NovaSetting $Cfg 'Daemon.RunMaintenanceOnDownload' $true)
+}
+
+# The games a recon request applies to. BRE and FE answer "<game> REQUEST" by
+# queueing a Recon Request to every board, with this board's own Recon Update
+# and Config Update; it writes nothing itself, and the next PLANETARY sends it.
+# Without it a board's recon reaches the others only at a reset or FE's 4-day
+# Time Check (hub #273). Immortal Barons has no such command.
+$Script:ReconRequestGames = @('BRE', 'FE')
+
+function Test-NovaReconRequest {
+    <#
+        Whether the daemon asks every board for a recon in this league: a
+        maintained BRE or FE league, by its own ReconRequest, else Daemon's
+        (on by default).
+    #>
+    param([hashtable] $Cfg, $League)
+
+    if (-not $League.GameFolder -or $Script:ReconRequestGames -notcontains $League.Game) { return $false }
+    if ($null -ne $League.ReconRequest) { return [bool]$League.ReconRequest }
+    return [bool](Get-NovaSetting $Cfg 'Daemon.ReconRequest' $true)
+}
+
+function Invoke-NovaReconRequest {
+    <#
+        Runs "<game> REQUEST" in each league that sends a recon request.
+        Returns Ran and Failed counts, as Invoke-NovaAllMaintenance does.
+    #>
+    param([hashtable] $Cfg)
+
+    $timeout = [int](Get-NovaSetting $Cfg 'Daemon.MaintenanceTimeoutSeconds' 300)
+    $requestArgs = [string](Get-NovaSetting $Cfg 'Daemon.ReconRequestArgs' 'REQUEST')
+    $ran = 0
+    $failed = 0
+    foreach ($league in (Get-NovaLeagues -Cfg $Cfg)) {
+        if (-not (Test-NovaReconRequest -Cfg $Cfg -League $league)) { continue }
+        if (Invoke-NovaGameMaintenance -League $league -TimeoutSeconds $timeout `
+                -Arguments $requestArgs -What 'recon request') { $ran++ }
+        else { $failed++ }
+    }
+    return [pscustomobject]@{ Ran = $ran; Failed = $failed }
 }
 
 function Invoke-NovaAllMaintenance {
@@ -1407,6 +1455,21 @@ function Test-NovaConfig {
     if ($onDownload -isnot [bool]) {
         $null = $problems.Add("Daemon.RunMaintenanceOnDownload must be `$true or `$false (got $onDownload)")
     }
+    $reconRequest = Get-NovaSetting $Cfg 'Daemon.ReconRequest' $true
+    if ($reconRequest -isnot [bool]) {
+        $null = $problems.Add("Daemon.ReconRequest must be `$true or `$false (got $reconRequest)")
+    }
+    $reconInterval = Get-NovaSetting $Cfg 'Daemon.ReconRequestIntervalMinutes' 1440
+    if ($reconInterval -isnot [int] -or $reconInterval -lt 1) {
+        $null = $problems.Add("Daemon.ReconRequestIntervalMinutes must be a whole number of minutes (1 or more), got '$reconInterval'")
+    }
+    $reconArgs = Get-NovaSetting $Cfg 'Daemon.ReconRequestArgs' 'REQUEST'
+    if ($reconArgs -isnot [string] -or -not $reconArgs.Trim()) {
+        $null = $problems.Add("Daemon.ReconRequestArgs must be a command line, got '$reconArgs'")
+    }
+    elseif ($reconArgs -match $Script:UnsafeCommandPattern) {
+        $null = $problems.Add("Daemon.ReconRequestArgs holds a character cmd.exe would act on (& | < > ^ % `" or a line break): $reconArgs")
+    }
 
     $leagues = @(Get-NovaLeagues -Cfg $Cfg)
     if ($leagues.Count -eq 0) { $null = $warnings.Add('No enabled leagues configured') }
@@ -1436,6 +1499,9 @@ function Test-NovaConfig {
             if ([string]$setting.Value -match $Script:UnsafeCommandPattern) {
                 $null = $problems.Add("${label}: $($setting.Name) holds a character cmd.exe would act on (& | < > ^ % `" or a line break): $($setting.Value)")
             }
+        }
+        if ($null -ne $league.ReconRequest -and $league.ReconRequest -isnot [bool]) {
+            $null = $problems.Add("${label}: ReconRequest must be `$true or `$false (got $($league.ReconRequest))")
         }
         if ($null -ne $league.RunMaintenanceOnDownload -and $league.RunMaintenanceOnDownload -isnot [bool]) {
             $null = $problems.Add("${label}: RunMaintenanceOnDownload must be `$true or `$false (got $($league.RunMaintenanceOnDownload))")
@@ -1793,6 +1859,10 @@ function Start-NovaDaemon {
     $onDownload = @($leagues | Where-Object {
             $_.GameFolder -and (Test-NovaMaintenanceOnDownload -Cfg $Cfg -League $_) } |
             ForEach-Object { $_.Key })
+    # The BRE and FE leagues that ask every board for a recon, and how often
+    $requesting = @($leagues | Where-Object { Test-NovaReconRequest -Cfg $Cfg -League $_ } |
+            ForEach-Object { $_.Key })
+    $requestInterval = [int](Get-NovaSetting $Cfg 'Daemon.ReconRequestIntervalMinutes' 1440)
 
     # The version and hub are already on the startup banner in Invoke-NovaMain.
     Write-NovaLog INFO 'Daemon mode'
@@ -1802,6 +1872,9 @@ function Start-NovaDaemon {
         if ($null -ne $league.RunMaintenanceOnDownload) {
             Write-NovaLog INFO "  $($league.Key): $([bool]$league.RunMaintenanceOnDownload)"
         }
+    }
+    if ($requesting.Count -gt 0) {
+        Write-NovaLog INFO "Recon request every ${requestInterval} min: $($requesting -join ', ')"
     }
     Write-NovaLog INFO 'Press Ctrl+C to stop'
 
@@ -1818,6 +1891,7 @@ function Start-NovaDaemon {
 
     $lastSync = [datetime]::MinValue
     $lastMaintenance = [datetime]::MinValue
+    $lastRequest = [datetime]::MinValue
 
     while (-not $Script:ShutdownRequested) {
         try {
@@ -1867,6 +1941,17 @@ function Start-NovaDaemon {
                 $stats.maintenance_count += $maint.Ran
                 $stats.errors += $maint.Failed
                 $lastMaintenance = Get-Date
+            }
+
+            # The first request goes after the first maintenance, then one per
+            # interval. The next maintenance sends what it queued, so it need
+            # not line up with the maintenance schedule.
+            if ($requesting.Count -gt 0 -and $lastMaintenance -ne [datetime]::MinValue -and
+                    ((Get-Date) - $lastRequest).TotalMinutes -ge $requestInterval) {
+                $req = Invoke-NovaReconRequest -Cfg $Cfg
+                $stats.errors += $req.Failed
+                # Also after a failure: retrying every 10 s would not help.
+                $lastRequest = Get-Date
             }
 
             if ($Script:ShutdownRequested) { break }

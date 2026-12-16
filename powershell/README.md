@@ -144,6 +144,14 @@ In `-Daemon` mode the client runs e.g. `BRE PLANETARY` in the game folder, eithe
 `RunMaintenanceOnDownload`. Immortal Barons sends packets on every run, so its leagues are
 best left to the schedule (`RunMaintenanceOnDownload = $false` in the league).
 
+Once a day (`Daemon.ReconRequestIntervalMinutes`, default 1440) the daemon also runs
+`BRE REQUEST` / `FE REQUEST` in each BRE and FE league, starting after the first
+maintenance. The game queues a Recon Request to every board, with this board's own Recon
+Update, and the next maintenance sends it. Without it the other boards see this board's
+recon only at a reset or, in FE, the 4-day Time Check, so their score and Recon screens show
+it days old. `Daemon.ReconRequest = $false` turns it off; a league's own `ReconRequest`
+overrides the daemon either way.
+
 The game is launched through `cmd.exe` **with its own console window**, and its output is not
 redirected. That looks wasteful and it is deliberate: BRE and FE are DOS-era console programs
 that need a real console. Suppressing the window or redirecting stdio makes them fail with
