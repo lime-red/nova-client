@@ -82,21 +82,27 @@ jobs:
       # release tarball, pinned so a new release cannot change CI under us. Only
       # ICU, below, comes from apt.
       - name: Install PowerShell
+        env:
+          # A directory holding powershell-<version>-linux-x64.tar.gz, e.g.
+          # http://nexus-hl.villa.local:8081/repository/bre-media/ci/powershell
+          # Unset: straight to GitHub.
+          PWSH_MIRROR: ${{ vars.NOVA_PWSH_MIRROR }}
         run: |
-          # From our Nexus (bre-media, anonymous read), with GitHub as the
-          # fallback for when Nexus is down: a dropped GitHub download once
-          # failed main (#85). Either way the tarball must match the sha256
-          # GitHub publishes for it (the release's hashes.sha256). To move to a
-          # new version, upload its tarball to bre-media/ci/powershell/ first
-          # and change both lines.
+          # From the mirror (our Nexus), with GitHub as the fallback for when
+          # it is down or unset: a dropped GitHub download once failed main
+          # (#85). Either way the tarball must match the sha256 GitHub
+          # publishes for it (the release's hashes.sha256). To move to a new
+          # version, upload its tarball to the mirror first and change both
+          # lines.
           PWSH_VERSION=7.6.6
           PWSH_SHA256=ddbc4a2d113bbd46d283cfedcbcd117a70caefd7673f41f2b4e0000badf103bc
           tgz="powershell-${PWSH_VERSION}-linux-x64.tar.gz"
           mkdir -p "$HOME/.local/opt/pwsh" "$HOME/.local/bin"
           got=""
-          for url in \
-              "http://nexus-hl.villa.local:8081/repository/bre-media/ci/powershell/$tgz" \
-              "https://github.com/PowerShell/PowerShell/releases/download/v${PWSH_VERSION}/$tgz"; do
+          urls=()
+          [ -z "$PWSH_MIRROR" ] || urls+=("${PWSH_MIRROR%/}/$tgz")
+          urls+=("https://github.com/PowerShell/PowerShell/releases/download/v${PWSH_VERSION}/$tgz")
+          for url in "${urls[@]}"; do
             if curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 -o /tmp/pwsh.tgz "$url" \
                 && echo "$PWSH_SHA256  /tmp/pwsh.tgz" | sha256sum -c --quiet -; then
               got=$url; break
@@ -126,20 +132,27 @@ jobs:
       # actually be executed on Linux.
       - name: Lint and test with PowerShell
         shell: pwsh
+        env:
+          # A NuGet v2 proxy of the PowerShell Gallery, e.g.
+          # http://nexus-hl.villa.local:8081/repository/psgallery-proxy/
+          # Unset: straight to PSGallery.
+          PSGALLERY_PROXY: ${{ vars.NOVA_PSGALLERY_PROXY }}
         run: |
-          # Modules through Nexus's PSGallery proxy (anonymous read), with
-          # PSGallery itself as the fallback when Nexus is down (#85).
+          # Modules through the proxy (our Nexus), with PSGallery itself as
+          # the fallback when it is down or unset (#85).
           $repo = 'PSGallery'
-          try {
-            Register-PSRepository -Name Nexus -InstallationPolicy Trusted -ErrorAction Stop `
-              -SourceLocation 'http://nexus-hl.villa.local:8081/repository/psgallery-proxy/'
-            Find-Module Pester -Repository Nexus -ErrorAction Stop | Out-Null
-            $repo = 'Nexus'
-          } catch {
-            Write-Output "::warning::PSGallery proxy on Nexus unusable ($_); using PSGallery"
-            Set-PSRepository PSGallery -InstallationPolicy Trusted
+          if ($env:PSGALLERY_PROXY) {
+            try {
+              Register-PSRepository -Name Proxy -InstallationPolicy Trusted -ErrorAction Stop `
+                -SourceLocation $env:PSGALLERY_PROXY
+              Find-Module Pester -Repository Proxy -ErrorAction Stop | Out-Null
+              $repo = 'Proxy'
+            } catch {
+              Write-Output "::warning::PSGallery proxy $($env:PSGALLERY_PROXY) unusable ($_); using PSGallery"
+            }
           }
-          Write-Output "modules from $repo"
+          if ($repo -eq 'PSGallery') { Set-PSRepository PSGallery -InstallationPolicy Trusted }
+          Write-Output "modules from $repo $(if ($repo -eq 'Proxy') { $env:PSGALLERY_PROXY })"
           Install-Module PSScriptAnalyzer -Repository $repo -Scope CurrentUser -Force
           Install-Module Pester -Repository $repo -Scope CurrentUser -Force -SkipPublisherCheck
           Invoke-ScriptAnalyzer -Path powershell -Recurse -Severity Error, Warning -EnableExit
