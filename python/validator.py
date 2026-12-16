@@ -423,6 +423,24 @@ class ClientValidator:
         except ValueError as e:
             self.errors.append(ValidationError("Config", f"daemon.{e}"))
 
+        lock = self.config.get("daemon", {}).get("maintenance_lock")
+        if lock is not None:
+            if not isinstance(lock, str) or not lock.strip():
+                self.errors.append(
+                    ValidationError("Config", f"daemon.maintenance_lock must be a file path, got {lock!r}")
+                )
+            else:
+                # Every game run opens it for writing (creating it if need be),
+                # and one that can't be opened does not run.
+                target = Path(lock)
+                usable = (os.access(target, os.W_OK) if target.exists()
+                          else target.parent.is_dir() and os.access(target.parent, os.W_OK))
+                if not usable:
+                    self.errors.append(
+                        ValidationError("Config", f"daemon.maintenance_lock: can't open {lock} for writing, "
+                                                  "and every game run needs to")
+                    )
+
         # Validate each enabled league
         leagues = self.config.get("leagues", {})
         enabled_count = 0
