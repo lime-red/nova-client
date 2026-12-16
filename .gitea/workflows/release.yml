@@ -108,7 +108,7 @@ jobs:
       - name: Deploy, board by board
         # Host mode: no node, so no `uses:`; plain shell as gitea-runner.
         run: |
-          [ -n "$HOSTS" ] || { echo "set the repository variable NOVA_DEPLOY_HOSTS (e.g. bbs11-hl.taild204f.ts.net bbs12-hl.taild204f.ts.net bbs10-hl.taild204f.ts.net)" >&2; exit 1; }
+          [ -n "$HOSTS" ] || { echo "set the repository variable NOVA_DEPLOY_HOSTS (e.g. sj-vtr.taild204f.ts.net bbs12-hl.taild204f.ts.net bbs10-hl.taild204f.ts.net)" >&2; exit 1; }
           for host in $HOSTS; do
             echo "::group::$host"
             if ! ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 \

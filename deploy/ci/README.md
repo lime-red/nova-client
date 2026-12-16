@@ -33,7 +33,7 @@ checkout back and restarts onto it.
 
 | Board | Account | Checkout | Unit |
 |---|---|---|---|
-| bbs11-hl (SJ) | eqx | /opt/eqx/nova-client | eqx-nova |
+| sj-vtr (SJ) | eqx | /opt/eqx/nova-client | eqx-nova |
 | bbs12-hl (DBZ) | lime | ~lime/nova-client | nova-client |
 | bbs10-hl (Eclipse) | lime | ~lime/nova-client | nova-client |
 
@@ -53,7 +53,7 @@ gets there can only move a client between release tags that are on main.
 
 ## Setting it up
 
-1. lime/ansible: enrol the three boards in `role-nova_client_deploy`. bbs11's
+1. lime/ansible: enrol the three boards in `role-nova_client_deploy`. sj-vtr's
    NetBox config context sets
    `"nova_client_deploy": {"owner": "eqx", "checkout": "/opt/eqx/nova-client", "unit": "eqx-nova"}`;
    bbs10 and bbs12 need nothing. Then run `apply_host_config` on each.
@@ -71,13 +71,17 @@ gets there can only move a client between release tags that are on main.
 4. Record each board's host key for gitea-runner, once you have checked the key.
    The job runs with `StrictHostKeyChecking=yes` and has no one to ask:
 
-       sudo -u gitea-runner ssh nova-deploy@bbs11-hl.taild204f.ts.net nova-client-deploy status
+       sudo -u gitea-runner ssh nova-deploy@sj-vtr.taild204f.ts.net nova-client-deploy status
 
    and the same for bbs12-hl and bbs10-hl. The command reports what each board is
-   running, so it also tests the whole path.
+   running, so it also tests the whole path. A board added later needs this too,
+   or its deploy stops at "Host key verification failed" (nova-client#83).
 5. Repository settings:
    - variable `NOVA_DEPLOY_HOSTS`:
-     `bbs11-hl.taild204f.ts.net bbs12-hl.taild204f.ts.net bbs10-hl.taild204f.ts.net`;
+     `sj-vtr.taild204f.ts.net bbs12-hl.taild204f.ts.net bbs10-hl.taild204f.ts.net`.
+     List only boards whose client should run: a board whose unit is disabled
+     or stopped (bbs11-hl, SJ's standby) is refused before anything changes,
+     and that stops the boards after it;
    - secret `GH_RELEASE_TOKEN`: a fine-grained GitHub token for
      lime-red/nova-client with Contents: read and write;
    - secret `RELEASE_TOKEN`: only needed if the job's own token is refused when
