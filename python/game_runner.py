@@ -231,7 +231,9 @@ class GameRunner:
         game_type: str,
         league_id: str,
         league_config: dict,
-        timeout: float = 300.0
+        timeout: float = 300.0,
+        args: Optional[str] = None,
+        what: str = "maintenance",
     ) -> GameRunResult:
         """
         Run maintenance command for a league.
@@ -241,10 +243,15 @@ class GameRunner:
             league_id: League number (e.g., "555")
             league_config: League configuration from config.toml
             timeout: Maximum seconds to wait for game to complete
+            args: run the game with these instead of maintenance_args, under
+                the same locks (the daemon's recon request: "REQUEST")
+            what: what the run is called in the log
 
         Returns:
             GameRunResult with success status and output
         """
+        if args is not None:
+            league_config = {**league_config, "maintenance_args": args}
         game_folder = league_config.get("game_folder")
         if not game_folder:
             return GameRunResult(
@@ -291,16 +298,16 @@ class GameRunner:
         if was_queued:
             queue_pos = self._get_queue_count(game_folder) + 1
             self._increment_queue(game_folder)
-            self.log("INFO", f"Queued {game_type} {league_id} maintenance (position {queue_pos})")
+            self.log("INFO", f"Queued {game_type} {league_id} {what} (position {queue_pos})")
 
         start_time = datetime.now()
 
         async with lock:
             if was_queued:
                 self._decrement_queue(game_folder)
-                self.log("INFO", f"Starting queued {game_type} {league_id} maintenance")
+                self.log("INFO", f"Starting queued {game_type} {league_id} {what}")
             else:
-                self.log("INFO", f"Starting {game_type} {league_id} maintenance: {full_command}")
+                self.log("INFO", f"Starting {game_type} {league_id} {what}: {full_command}")
 
             try:
                 async with game_folder_lock(game_folder_path, self.log):
@@ -326,9 +333,9 @@ class GameRunner:
                 result.command = full_command
 
                 if result.success:
-                    self.log("INFO", f"Completed {game_type} {league_id} maintenance in {duration:.1f}s")
+                    self.log("INFO", f"Completed {game_type} {league_id} {what} in {duration:.1f}s")
                 else:
-                    self.log("ERROR", f"Failed {game_type} {league_id} maintenance: {result.error}")
+                    self.log("ERROR", f"Failed {game_type} {league_id} {what}: {result.error}")
 
                 return result
 

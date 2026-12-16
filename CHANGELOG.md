@@ -7,6 +7,19 @@ Python-only release, which is the code that had been running in production.
 
 ## [Unreleased]
 
+### Added
+- **The daemon asks every board for a recon once a day** (Python and PowerShell, hub
+  #273, #185). Each BRE and FE league runs `BRE REQUEST` / `FE REQUEST` every
+  `recon_request_interval` minutes (default 1440), under the same locks as maintenance,
+  and the next PLANETARY sends what it queued: a Recon Request, plus this board's own
+  Recon Update and Config Update, to every board. Until now a board's recon reached the
+  other boards only at a reset or, in FE, the 4-day Time Check; it answered other boards'
+  requests only to the board that asked. So boards running this client went days without
+  seeing each other in 015F, while eots and Tentacle, which request daily, stayed fresh.
+  On by default; `[daemon] recon_request = false` turns it off, and a league's own
+  `recon_request` overrides the daemon either way. The REQUEST run writes nothing itself;
+  checked on scratch copies of both games.
+
 ## [0.7.3] — 2026-12-10
 
 ### Fixed
