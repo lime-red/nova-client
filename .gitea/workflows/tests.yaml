@@ -127,8 +127,20 @@ jobs:
       - name: Lint and test with PowerShell
         shell: pwsh
         run: |
-          Set-PSRepository PSGallery -InstallationPolicy Trusted
-          Install-Module PSScriptAnalyzer -Scope CurrentUser -Force
-          Install-Module Pester -Scope CurrentUser -Force -SkipPublisherCheck
+          # Modules through Nexus's PSGallery proxy (anonymous read), with
+          # PSGallery itself as the fallback when Nexus is down (#85).
+          $repo = 'PSGallery'
+          try {
+            Register-PSRepository -Name Nexus -InstallationPolicy Trusted -ErrorAction Stop `
+              -SourceLocation 'http://nexus-hl.villa.local:8081/repository/psgallery-proxy/'
+            Find-Module Pester -Repository Nexus -ErrorAction Stop | Out-Null
+            $repo = 'Nexus'
+          } catch {
+            Write-Output "::warning::PSGallery proxy on Nexus unusable ($_); using PSGallery"
+            Set-PSRepository PSGallery -InstallationPolicy Trusted
+          }
+          Write-Output "modules from $repo"
+          Install-Module PSScriptAnalyzer -Repository $repo -Scope CurrentUser -Force
+          Install-Module Pester -Repository $repo -Scope CurrentUser -Force -SkipPublisherCheck
           Invoke-ScriptAnalyzer -Path powershell -Recurse -Severity Error, Warning -EnableExit
           Invoke-Pester -Path powershell/tests -CI
