@@ -7,6 +7,13 @@ Python-only release, which is the code that had been running in production.
 
 ## [Unreleased]
 
+### Fixed
+
+- `--validate` on Python 3.14 and later: a game folder behind a folder the
+  client's user can't enter was reported as "does not exist". From 3.14 Python
+  can't tell those two apart, so unless the client runs as root the message now
+  says "not found or not accessible" and asks you to check both (#88).
+
 ## [0.8.0] — 2026-12-16
 
 Every board's recon now reaches the others daily (hub #273). The recon request is on by

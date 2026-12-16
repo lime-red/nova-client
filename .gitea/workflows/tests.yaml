@@ -59,6 +59,37 @@ jobs:
       - name: Run tests
         run: pytest
 
+      - name: Run tests as a user who is not root
+        # The job runs as root, which skips the tests that need permissions
+        # to bind, such as a game folder behind a folder the client can't
+        # enter (#88). So run the suite again as nobody, and fail if those
+        # tests were skipped anyway.
+        run: |
+          if [ "$(id -u)" != 0 ]; then echo "not root: the step above ran them"; exit 0; fi
+          # A venv of its own with real copies, not links into root's uv
+          # cache (which nobody can't read: pytest became an empty namespace
+          # package), and a copy of the checkout, both world-readable. The
+          # base interpreter must be reachable too, wherever it lives.
+          umask 022
+          cp -r .. /tmp/nonroot-src && rm -rf /tmp/nonroot-src/.venv
+          (cd /tmp/nonroot-src && UV_PROJECT_ENVIRONMENT=/tmp/nonroot-venv \
+            uv sync --locked --link-mode=copy -q --python ${{ matrix.python }})
+          base=$(/tmp/nonroot-venv/bin/python -c 'import sys; print(sys.base_prefix)')
+          d=$base; while [ "$d" != / ]; do chmod o+rx "$d"; d=$(dirname "$d"); done
+          chmod -R o+rX "$base"
+          # nobody owns its copy, as a board's user owns its checkout: tests
+          # that leave metrics_file at its default write metrics.json there.
+          chown -R 65534:65534 /tmp/nonroot-src
+          cd /tmp/nonroot-src/python
+          # setpriv keeps root's environment; pytest names its temp folder
+          # after USER/LOGNAME, so they must say nobody too.
+          setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp USER=nobody LOGNAME=nobody \
+            /tmp/nonroot-venv/bin/python -m pytest -p no:cacheprovider -rs 2>&1 | tee /tmp/nonroot.log
+          [ "${PIPESTATUS[0]}" = 0 ]
+          if grep -q "SKIPPED.*POSIX permissions" /tmp/nonroot.log; then
+            echo "the permission tests were skipped as nobody too" >&2; exit 1
+          fi
+
   powershell:
     runs-on: ubuntu-latest
     steps:
