@@ -7,6 +7,18 @@ Python-only release, which is the code that had been running in production.
 
 ## [Unreleased]
 
+### Added
+
+- **Sync now** (#78): SIGUSR1 (`systemctl kill --kill-whom=main -s USR1 nova-client`), or touching
+  `<config>.sync` next to the config, ends the daemon's wait and syncs at once.
+  The file is deleted first, so one touch is one sync. Asks during a sync give
+  one more sync after it, never two at once. Maintenance timing doesn't change.
+- **`linux/nova-client@.service`** (#78), a template for running one daemon per
+  client ID on a host (local leagues). `%i` names the config and the working
+  directory, `/opt/nova-client/instances/%i/`. `linux/README.md` explains it,
+  and warns that relative paths in a config follow the working directory, not
+  the config file.
+
 ### Fixed
 
 - `--validate` on Python 3.14 and later: a game folder behind a folder the

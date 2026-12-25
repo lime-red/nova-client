@@ -22,7 +22,16 @@ from instance_lock import InstanceLock
 # Load environment variables
 from dotenv import load_dotenv
 
-load_dotenv()
+
+def dotenv_disabled() -> bool:
+    """PYTHON_DOTENV_DISABLED=1 skips .env. nova-client@.service sets it, so
+    a shared python/.env can't hand every instance the same client ID (#78).
+    Newer python-dotenv honours the variable itself; the locked one doesn't."""
+    return os.environ.get("PYTHON_DOTENV_DISABLED", "").strip().lower() in ("1", "true", "yes")
+
+
+if not dotenv_disabled():
+    load_dotenv()
 
 # Config sections name the game; the hub's league ids carry its letter.
 GAME_LETTERS = {"BRE": "B", "FE": "F", "IB": "I"}

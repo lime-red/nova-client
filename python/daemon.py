@@ -71,6 +71,13 @@ class NovaDaemon:
         self._shutdown = False
         self._shutdown_event = asyncio.Event()
 
+        # Sync now (#78): SIGUSR1, or a file <config>.sync, ends the wait for
+        # the next sync. One flag, so any number of asks during a sync give
+        # one more sync after it, never two at once.
+        self._sync_now = asyncio.Event()
+        self.sync_trigger = Path(str(config_path) + ".sync")
+        self._stuck_trigger: Optional[float] = None  # mtime of one we could not delete
+
         # Timing state
         self._last_sync: Optional[datetime] = None
         self._last_maintenance: Optional[datetime] = None
@@ -230,22 +237,15 @@ class NovaDaemon:
                 # Wait for the shorter interval or shutdown
                 wait_time = min(sync_wait, maint_wait, 10)  # Check at least every 10s
 
-                try:
-                    await asyncio.wait_for(
-                        self._shutdown_event.wait(),
-                        timeout=wait_time
-                    )
-                    # Shutdown event was set
-                    break
-                except asyncio.TimeoutError:
-                    pass  # Normal timeout, check what needs to run
-
+                asked = await self._wait(wait_time)
                 if self._shutdown:
                     break
 
-                # Check if sync is due
+                # Check if sync is due, or was asked for
                 now = datetime.now()
-                if self._last_sync:
+                if asked:
+                    await self._run_sync()
+                elif self._last_sync:
                     time_since_sync = (now - self._last_sync).total_seconds()
                     if time_since_sync >= sync_interval:
                         await self._run_sync()
@@ -272,6 +272,68 @@ class NovaDaemon:
 
         self.log("INFO", "Daemon shutting down...")
         self._print_stats()
+
+    async def _wait(self, seconds: float) -> bool:
+        """Wait up to `seconds`. True if a sync was asked for meanwhile, by
+        SIGUSR1 or the trigger file; False on timeout or shutdown.
+
+        The trigger file is looked at about once a second. Maintenance and
+        recon timing are untouched: the loop goes on to check them as after
+        any wait."""
+        deadline = asyncio.get_running_loop().time() + max(0.0, seconds)
+        while not self._shutdown:
+            # The file first: a signal and a touch during one sync are one ask.
+            file_asked = self._take_trigger()
+            if self._sync_now.is_set() or file_asked:
+                self._sync_now.clear()
+                return True
+            left = deadline - asyncio.get_running_loop().time()
+            if left <= 0:
+                # Yield even so: a loop of zero waits (a first sync that keeps
+                # failing) must still let SIGTERM and SIGUSR1 run.
+                await asyncio.sleep(0)
+                return False
+            shutdown = asyncio.ensure_future(self._shutdown_event.wait())
+            asked = asyncio.ensure_future(self._sync_now.wait())
+            try:
+                await asyncio.wait({shutdown, asked}, timeout=min(1.0, left),
+                                   return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for f in (shutdown, asked):
+                    f.cancel()
+        return False
+
+    def _take_trigger(self) -> bool:
+        """True once per touch of <config>.sync. The file goes first, so one
+        touch is one sync. One that cannot be deleted is logged and then left
+        alone until it is touched again, rather than syncing every second."""
+        try:
+            mtime = self.sync_trigger.stat().st_mtime
+        except FileNotFoundError:
+            self._stuck_trigger = None
+            return False
+        except OSError as e:
+            self.log("WARNING", f"Cannot read sync trigger {self.sync_trigger}: {e}")
+            return False
+        if self._stuck_trigger == mtime:
+            return False
+        try:
+            self.sync_trigger.unlink()
+        except FileNotFoundError:
+            return False  # taken by someone else between the two calls
+        except OSError as e:
+            self._stuck_trigger = mtime
+            self.log("WARNING", f"Cannot delete sync trigger {self.sync_trigger} ({e}); "
+                                f"syncing once, then ignoring it until it is touched again")
+            return True
+        self._stuck_trigger = None
+        self.log("INFO", f"Sync asked for by {self.sync_trigger.name}")
+        return True
+
+    def _ask_sync(self, sig=None):
+        """SIGUSR1: sync now, or once more after the sync under way."""
+        self.log("INFO", "Received SIGUSR1: syncing now")
+        self._sync_now.set()
 
     async def _hold_lock(self) -> bool:
         """Wait for a hand-run client.py to finish. False if shut down first."""
@@ -535,6 +597,8 @@ class NovaDaemon:
             # Unix-like systems
             for sig in (signal.SIGINT, signal.SIGTERM):
                 self._loop.add_signal_handler(sig, self._handle_signal, sig)
+            # Sync now (#78): systemctl kill --kill-whom=main -s USR1 nova-client@sj2
+            self._loop.add_signal_handler(signal.SIGUSR1, self._ask_sync)
         else:
             # Windows - use signal module (works for SIGINT/Ctrl+C)
             signal.signal(signal.SIGINT, self._handle_signal_windows)
