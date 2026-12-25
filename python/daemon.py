@@ -282,11 +282,16 @@ class NovaDaemon:
         any wait."""
         deadline = asyncio.get_running_loop().time() + max(0.0, seconds)
         while not self._shutdown:
-            if self._sync_now.is_set() or self._take_trigger():
+            # The file first: a signal and a touch during one sync are one ask.
+            file_asked = self._take_trigger()
+            if self._sync_now.is_set() or file_asked:
                 self._sync_now.clear()
                 return True
             left = deadline - asyncio.get_running_loop().time()
             if left <= 0:
+                # Yield even so: a loop of zero waits (a first sync that keeps
+                # failing) must still let SIGTERM and SIGUSR1 run.
+                await asyncio.sleep(0)
                 return False
             shutdown = asyncio.ensure_future(self._shutdown_event.wait())
             asked = asyncio.ensure_future(self._sync_now.wait())
@@ -592,7 +597,7 @@ class NovaDaemon:
             # Unix-like systems
             for sig in (signal.SIGINT, signal.SIGTERM):
                 self._loop.add_signal_handler(sig, self._handle_signal, sig)
-            # Sync now (#78), e.g. systemctl kill -s USR1 nova-client@sj2
+            # Sync now (#78): systemctl kill --kill-whom=main -s USR1 nova-client@sj2
             self._loop.add_signal_handler(signal.SIGUSR1, self._ask_sync)
         else:
             # Windows - use signal module (works for SIGINT/Ctrl+C)

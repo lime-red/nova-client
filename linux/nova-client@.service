@@ -20,7 +20,7 @@
 # Put [daemon] maintenance_lock = "/run/lock/nova-maint.lock" in every
 # instance's config so their game runs take turns.
 #
-# Sync now: systemctl kill -s USR1 nova-client@sj2, or touch the instance's
+# Sync now: systemctl kill --kill-whom=main -s USR1 nova-client@sj2, or touch the instance's
 # config.toml.sync (which works across users, e.g. from a door).
 #
 # The rest is the single unit's, nova-client.service: read its comments for
@@ -67,6 +67,9 @@ Environment=PYTHONUNBUFFERED=1
 #   printf 'HUB_CLIENT_ID=...\nHUB_CLIENT_SECRET=...\n' | sudo tee /etc/default/nova-client-<name>
 # The leading '-' means "start anyway if the file is absent".
 EnvironmentFile=-/etc/default/nova-client-%i
+# No .env: one in python/ or the repo root would give every instance the same
+# credentials, overriding each instance's own config (#78).
+Environment=PYTHON_DOTENV_DISABLED=1
 
 # Fail fast and legibly on a bad config. The script path is absolute because
 # the working directory is the instance's, not python/.

@@ -92,13 +92,17 @@ journalctl -u nova-client@sj2 -f
 - **Share one `maintenance_lock`.** Put the same `[daemon] maintenance_lock` path, for
   example `/run/lock/nova-maint.lock`, in every instance's config. The daemons then run games
   one at a time across the host, the way one daemon's leagues already do.
-- **Credentials** go in `/etc/default/nova-client-<name>`, one file per instance.
+- **Credentials** go in `/etc/default/nova-client-<name>`, one file per instance. The template
+  sets `PYTHON_DOTENV_DISABLED=1`, so a `.env` in `python/` or the repo root is not read: it
+  would give every instance the same client ID.
 
 ### Sync now
 
 A daemon waits `sync_interval` between syncs. Either of these ends the wait and syncs at once:
 
-- `systemctl kill -s USR1 nova-client@sj2` (or `nova-client`): SIGUSR1 to the daemon.
+- `systemctl kill --kill-whom=main -s USR1 nova-client@sj2` (or `nova-client`): SIGUSR1 to the daemon.
+  `--kill-whom=main` matters: without it systemd signals every process in the unit, and a
+  game running maintenance would get SIGUSR1 too.
 - `touch /opt/nova-client/instances/sj2/config.toml.sync`: a file named after the config with
   `.sync` added. The daemon looks for it about once a second while it waits, deletes it, then
   syncs. This works across users (give the other user write access to the directory) and on

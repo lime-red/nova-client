@@ -9,7 +9,7 @@ Python-only release, which is the code that had been running in production.
 
 ### Added
 
-- **Sync now** (#78): SIGUSR1 (`systemctl kill -s USR1 nova-client`), or touching
+- **Sync now** (#78): SIGUSR1 (`systemctl kill --kill-whom=main -s USR1 nova-client`), or touching
   `<config>.sync` next to the config, ends the daemon's wait and syncs at once.
   The file is deleted first, so one touch is one sync. Asks during a sync give
   one more sync after it, never two at once. Maintenance timing doesn't change.

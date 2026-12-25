@@ -167,3 +167,46 @@ async def test_without_an_ask_the_wait_runs_its_course(tmp_path, monkeypatch):
     assert loop.time() - start >= 0.29
     d._handle_signal(signal.SIGTERM)
     assert await d._wait(5) is False              # shutdown ends it too
+
+
+@pytest.mark.asyncio
+async def test_a_zero_wait_still_lets_other_callbacks_run(tmp_path, monkeypatch):
+    # A first sync that keeps failing leaves _last_sync unset: the loop then
+    # waits 0 s over and over, and must still let a SIGTERM's callback run.
+    d = _daemon(tmp_path, monkeypatch)
+    ran = []
+    asyncio.get_running_loop().call_soon(ran.append, True)
+    assert await d._wait(0) is False
+    assert ran == [True]
+
+
+@pytest.mark.asyncio
+async def test_a_signal_and_a_touch_during_one_sync_give_one_more_sync(tmp_path, monkeypatch):
+    d = _daemon(tmp_path, monkeypatch, sync_seconds=0.5)
+    task = asyncio.create_task(d.run())
+    await _until(lambda: d.running == 1)
+    d._ask_sync()
+    d.sync_trigger.touch()
+    await _until(lambda: len(d.syncs) == 2, timeout=3)
+    await asyncio.sleep(2)
+    assert len(d.syncs) == 2
+    assert not d.sync_trigger.exists()
+    await _stop(d, task)
+
+
+@pytest.mark.parametrize("value, loaded", [("1", False), ("true", False), ("", True)])
+def test_python_dotenv_disabled_keeps_a_dotenv_out(tmp_path, value, loaded):
+    # nova-client@.service sets it, so a shared python/.env can't give every
+    # instance the same credentials (#78). client.py loads .env on import.
+    import subprocess
+    here = Path(__file__).resolve().parent.parent
+    (tmp_path / ".env").write_text("HUB_CLIENT_ID=from-dotenv\n")
+    env = {k: v for k, v in os.environ.items() if k != "HUB_CLIENT_ID"}
+    env["PYTHON_DOTENV_DISABLED"] = value
+    out = subprocess.run(
+        [sys.executable, "-c",
+         f"import sys, os; sys.path.insert(0, {str(here)!r}); "
+         "import dotenv; dotenv.find_dotenv = lambda *a, **k: '.env'; "
+         "import client; print(os.environ.get('HUB_CLIENT_ID'))"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, check=True).stdout.strip()
+    assert out == ("from-dotenv" if loaded else "None")

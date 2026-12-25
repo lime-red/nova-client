@@ -551,8 +551,9 @@ def main() -> int:
     parser.add_argument("--config", default="config.toml", help="Path to configuration file (default: config.toml)")
     args = parser.parse_args()
 
-    # client.py reads the credentials from .env too
-    load_dotenv()
+    # client.py reads the credentials from .env too, unless disabled (#78)
+    if os.environ.get("PYTHON_DOTENV_DISABLED", "").strip().lower() not in ("1", "true", "yes"):
+        load_dotenv()
     validator = ClientValidator(args.config)
     success = validator.validate()
     validator.print_results()
