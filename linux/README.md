@@ -67,6 +67,47 @@ Check your edits before restarting:
 systemd-analyze verify /etc/systemd/system/nova-client.service
 ```
 
+## Several daemons on one host (local leagues)
+
+A BBS that runs several copies of a game, each polling the hub under its own client ID, runs
+one daemon per client ID (#78). `nova-client@.service` is a template for that: the instance
+name picks both the config and the working directory.
+
+```bash
+sudo cp nova-client@.service /etc/systemd/system/
+sudo mkdir -p /opt/nova-client/instances/sj2
+sudo cp sj2-config.toml /opt/nova-client/instances/sj2/config.toml
+sudo chown -R nova:nova /opt/nova-client/instances/sj2
+sudo systemctl daemon-reload
+sudo systemctl enable --now nova-client@sj2
+
+journalctl -u nova-client@sj2 -f
+```
+
+- **Give each instance its own working directory.** Relative paths in a config
+  (`archive_dir`, `metrics_file`, `log_dir`, `dosemu_config_dir`) resolve against the
+  *working directory*, not the config file. Two instances sharing one write the same archive,
+  and since BRE and FE reuse packet names they overwrite each other's packets. The template
+  gives each `/opt/nova-client/instances/<name>/`. Absolute paths work as well.
+- **Share one `maintenance_lock`.** Put the same `[daemon] maintenance_lock` path, for
+  example `/run/lock/nova-maint.lock`, in every instance's config. The daemons then run games
+  one at a time across the host, the way one daemon's leagues already do.
+- **Credentials** go in `/etc/default/nova-client-<name>`, one file per instance.
+
+### Sync now
+
+A daemon waits `sync_interval` between syncs. Either of these ends the wait and syncs at once:
+
+- `systemctl kill -s USR1 nova-client@sj2` (or `nova-client`): SIGUSR1 to the daemon.
+- `touch /opt/nova-client/instances/sj2/config.toml.sync`: a file named after the config with
+  `.sync` added. The daemon looks for it about once a second while it waits, deletes it, then
+  syncs. This works across users (give the other user write access to the directory) and on
+  Windows.
+
+One ask is one sync. Asks that arrive during a sync give one more sync after it, never two at
+once. A trigger file the daemon can't delete gives one sync and one warning in the log, and is
+then ignored until it is touched again.
+
 ## sync_and_process.sh.example
 
 A pre-daemon shell wrapper: run one sync, then run the game if packets arrived. Superseded by

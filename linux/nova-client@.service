@@ -1,0 +1,107 @@
+# Nova Client daemon, one instance per client ID (#78).
+#
+# For a BBS that runs several copies of a game under several client IDs (a
+# local league), each copy gets its own daemon, its own config and its own
+# working directory. The instance name (%i) names both:
+#
+#   /opt/nova-client/instances/<name>/config.toml   the instance's config
+#   /opt/nova-client/instances/<name>/              its working directory
+#
+# Relative paths in a config (archive_dir, metrics_file, log_dir,
+# dosemu_config_dir) resolve against the WORKING DIRECTORY, not the config
+# file. One directory per instance keeps them apart: BRE and FE reuse packet
+# names, so two instances sharing an archive_dir would overwrite each other.
+#
+# Install:
+#   sudo cp linux/nova-client@.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now nova-client@sj2
+#
+# Put [daemon] maintenance_lock = "/run/lock/nova-maint.lock" in every
+# instance's config so their game runs take turns.
+#
+# Sync now: systemctl kill -s USR1 nova-client@sj2, or touch the instance's
+# config.toml.sync (which works across users, e.g. from a door).
+#
+# The rest is the single unit's, nova-client.service: read its comments for
+# why each line is there. Adjust User/Group and /opt/nova-client to your
+# install, as there.
+#
+# Watch one with:
+#   journalctl -u nova-client@sj2 -f
+
+[Unit]
+Description=Nova Client daemon %i (BBS packet sync + game maintenance)
+Documentation=https://github.com/lime-red/nova-client
+After=network-online.target
+Wants=network-online.target
+
+# systemd's default is 5 starts in 10 seconds, after which it gives up
+# permanently and leaves the unit dead. Combined with Restart=always below,
+# any fault that kills the daemon quickly - a bad config, an unreachable hub
+# at boot - would silently take the node offline until someone noticed.
+# 10 starts per 5 minutes tolerates a transient fault without masking a real
+# crash loop.
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+# Type=exec rather than simple: systemd waits for a successful execve, so a
+# missing interpreter or a typo in ExecStart is reported as a start failure
+# instead of a "successful" start followed by an immediate exit.
+Type=exec
+User=nova
+Group=nova
+WorkingDirectory=/opt/nova-client/instances/%i
+
+# Without this, Python buffers stdout when it is a pipe, and journald receives
+# your logs in 8 KB bursts - so `journalctl -f` sits silent for an hour and
+# then dumps everything at once. This is the difference between logs you can
+# debug with and logs you can only read afterwards.
+Environment=PYTHONUNBUFFERED=1
+
+# Optional. Keeps hub credentials out of the repo checkout: client.py already
+# prefers HUB_CLIENT_ID / HUB_CLIENT_SECRET from the environment over whatever
+# is in config.toml, so no code change is needed to use this.
+#   sudo install -m 600 -o root -g root /dev/null /etc/default/nova-client-<name>
+#   printf 'HUB_CLIENT_ID=...\nHUB_CLIENT_SECRET=...\n' | sudo tee /etc/default/nova-client-<name>
+# The leading '-' means "start anyway if the file is absent".
+EnvironmentFile=-/etc/default/nova-client-%i
+
+# Fail fast and legibly on a bad config. The script path is absolute because
+# the working directory is the instance's, not python/.
+ExecStartPre=/opt/nova-client/.venv/bin/python3 /opt/nova-client/python/daemon.py --validate --config /opt/nova-client/instances/%i/config.toml
+ExecStart=/opt/nova-client/.venv/bin/python3 /opt/nova-client/python/daemon.py --verbose --config /opt/nova-client/instances/%i/config.toml
+
+Restart=always
+RestartSec=5
+
+# 'mixed' sends SIGTERM to the main process only and SIGKILL to the rest of
+# the group after TimeoutStopSec. daemon.py handles SIGTERM and shuts down
+# cleanly; the default 'control-group' would SIGTERM a running dosemu child
+# mid-game instead of letting the daemon finish the turn it is processing.
+KillMode=mixed
+TimeoutStopSec=30
+
+# Straight to journald. SyslogIdentifier keeps the stream readable there, and
+# in anything that ships the journal elsewhere.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=nova-client@%i
+
+# Conservative hardening only, and deliberately so. dosemu2 is fragile about
+# its environment - it needs /dev access, a writable tmp, and a TERM that can
+# position the cursor. ProtectSystem=strict, PrivateDevices, PrivateTmp and
+# MemoryDenyWriteExecute have all been left OFF on purpose: the failure mode
+# they produce is a game that silently stops processing turns, which is a
+# miserable thing to debug. Do not tighten these without testing a real
+# PLANETARY run afterwards.
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
