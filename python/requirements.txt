@@ -22,7 +22,7 @@ propcache==0.5.4
     # via
     #   aiohttp
     #   yarl
-python-dotenv==1.2.4
+python-dotenv==1.2.5
     # via nova-client
 toml==0.10.2
     # via nova-client
