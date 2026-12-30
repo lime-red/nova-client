@@ -55,59 +55,41 @@ checkout back and restarts onto it.
   the gitea release. Gitea rejects secret names that start with `GITEA_` or
   `GITHUB_`; the workflow hands this one to `release.sh` as `GITEA_TOKEN`.
 
-## The old route, on novahub-hl
-
-Until common/homelab#119 retires it, the runner below is still installed but no job
-uses it any more. "Who may do what" and "Setting it up" below describe that route.
-
 ## Who may do what
 
-- **Runner:** gitea-runner on novahub-hl, host mode, registered to this repo
-  only, capacity 1. It has no sudo. Its jobs can only ssh out.
-- **Tailnet:** novahub-hl carries `tag:nova-deploy`. The policy lets that tag
-  ssh to `tag:bbs` as `nova-deploy`, and nothing else. No key is minted.
+- **Caller:** the `deploy` job holds `DEPLOY_TOKEN`, which can start common/deploy's
+  workflows and read their logs. It never reaches a board itself. Release tags and
+  dispatches only: never pull requests.
+- **Deploy runner:** gitea-deploy-hl, which only takes jobs from common/deploy's main
+  (lime/ansible role `deploy_runner`). It decides which boards, which account and
+  which command from `services.json`, never from an input.
+- **Tailnet:** gitea-deploy-hl carries `tag:deploy`. The policy lets that tag ssh to
+  the boards (`tag:bbs`) as `nova-deploy`. No key is minted.
 - **Board:** `nova-deploy` may run one root-owned script as the client's owner.
   The owner may run `systemctl restart <unit>` as root.
 
-Tailscale ssh trusts the machine, not the local account. So anything running
-on novahub-hl can reach the boards as `nova-deploy`, including the dev
-account's agent sessions. That is why every check lives on the board. Whoever
-gets there can only move a client between release tags that are on main.
+Tailscale ssh trusts the machine, not the local account, so anything on the deploy
+runner can reach the boards as `nova-deploy`. So the board checks the release tag,
+that it is on main and that `VERSION` agrees, whoever asks: whoever gets there can only
+move a client between release tags on main. Whether the tests passed is checked by the
+release gate and by common/deploy only; a deploy run by hand on a board skips that check.
 
-## Setting it up
+## Adding or removing a board
 
-1. lime/ansible: enrol the three boards in `role-nova_client_deploy`. sj-vtr's
-   NetBox config context sets
-   `"nova_client_deploy": {"owner": "eqx", "checkout": "/opt/eqx/nova-client", "unit": "eqx-nova"}`;
-   bbs10 and bbs12 need nothing. Then run `apply_host_config` on each.
-2. Tailnet: tag novahub-hl `tag:nova-deploy`. Add the ssh rule
-   `tag:nova-deploy → tag:bbs` as `nova-deploy`, and a tcp:22 grant to match.
-3. On novahub-hl, from any checkout of this repo: `sudo sh deploy/ci/install.sh`.
-   Then register the runner with a token from
-   Settings → Actions → Runners → Create new runner
-   (`https://gitea-hl.taild204f.ts.net/lime/nova-client/settings/actions/runners`):
-
-       sudo -u gitea-runner sh -c 'cd /var/lib/gitea-runner && gitea-runner --config /etc/act_runner/config.yaml register --no-interactive \
-         --instance https://gitea-hl.taild204f.ts.net --name novahub-hl --labels novadeploy:host --token <TOKEN>'
-       sudo systemctl start act-runner.service
-
-4. Record each board's host key for gitea-runner, once you have checked the key.
-   The job runs with `StrictHostKeyChecking=yes` and has no one to ask:
-
-       sudo -u gitea-runner ssh nova-deploy@sj-vtr.taild204f.ts.net nova-client-deploy status
-
-   and the same for bbs12-hl and bbs10-hl. The command reports what each board is
-   running, so it also tests the whole path. A board added later needs this too,
-   or its deploy stops at "Host key verification failed" (nova-client#83).
-5. Repository settings:
-   - variable `NOVA_DEPLOY_HOSTS`:
-     `sj-vtr.taild204f.ts.net bbs12-hl.taild204f.ts.net bbs10-hl.taild204f.ts.net`.
-     List only boards whose client should run: a board whose unit is disabled
-     or stopped (bbs11-hl, SJ's standby) is refused before anything changes,
-     and that stops the boards after it. The secrets are in "Repository secrets" above.
-
-Until the runner exists, `deploy` jobs wait in the queue for `novadeploy`. The
-gate and the notes run regardless.
+1. lime/ansible: enrol the board in `role-nova_client_deploy`. If the client isn't
+   lime's stock `nova-client.service` in `~lime/nova-client`, set its NetBox config
+   context, as sj-vtr's does:
+   `"nova_client_deploy": {"owner": "eqx", "checkout": "/opt/eqx/nova-client", "unit": "eqx-nova"}`.
+   Then run `apply_host_config` on it.
+2. Tailnet: tag the board `tag:bbs`, for the Tailscale ssh rule from `tag:deploy`, and
+   `tag:server`, for the tcp:22 grant from `tag:deploy` (or give it an equivalent grant).
+3. common/deploy: add the board to `services.json`'s `nova-client` hosts, in the order
+   it should go, through a PR on its fork. List only boards whose client should run:
+   a board whose unit is disabled or stopped (bbs11-hl, SJ's standby) is refused
+   before anything changes, and that stops the boards after it.
+4. The deploy runner records a new board's host key on first contact
+   (`StrictHostKeyChecking=accept-new`). A board whose key changes (a rebuild) is
+   refused until its old key is removed there (common/homelab#47).
 
 ## By hand
 
