@@ -69,8 +69,10 @@ checkout back and restarts onto it.
   The owner may run `systemctl restart <unit>` as root.
 
 Tailscale ssh trusts the machine, not the local account, so anything on the deploy
-runner can reach the boards as `nova-deploy`. That is why every check also lives on
-the board: whoever gets there can only move a client between release tags on main.
+runner can reach the boards as `nova-deploy`. So the board checks the release tag,
+that it is on main and that `VERSION` agrees, whoever asks: whoever gets there can only
+move a client between release tags on main. Whether the tests passed is checked by the
+release gate and by common/deploy only; a deploy run by hand on a board skips that check.
 
 ## Adding or removing a board
 
@@ -79,7 +81,8 @@ the board: whoever gets there can only move a client between release tags on mai
    context, as sj-vtr's does:
    `"nova_client_deploy": {"owner": "eqx", "checkout": "/opt/eqx/nova-client", "unit": "eqx-nova"}`.
    Then run `apply_host_config` on it.
-2. Tailnet: tag the board `tag:bbs`, which the `tag:deploy` ssh rule covers.
+2. Tailnet: tag the board `tag:bbs`, for the Tailscale ssh rule from `tag:deploy`, and
+   `tag:server`, for the tcp:22 grant from `tag:deploy` (or give it an equivalent grant).
 3. common/deploy: add the board to `services.json`'s `nova-client` hosts, in the order
    it should go, through a PR on its fork. List only boards whose client should run:
    a board whose unit is disabled or stopped (bbs11-hl, SJ's standby) is refused
