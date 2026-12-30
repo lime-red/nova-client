@@ -7,17 +7,19 @@
 #   notes    tools/release.sh: CHANGELOG.md's section for the version, from the
 #            tag, as the gitea and GitHub releases. Waits for the tag to reach
 #            GitHub through the push mirror.
-#   deploy   on novahub-hl's runner (label `novadeploy`; deploy/ci/README.md),
-#            board by board over tailscale ssh as nova-deploy, in the order of
-#            the repository variable NOVA_DEPLOY_HOSTS. Each board runs
-#            nova-client-deploy <tag> (lime/ansible role nova_client_deploy),
-#            which checks the tag again, waits for the client to be idle,
-#            restarts it and rolls back if it does not stay up. The first
-#            board that fails stops the rest.
+#   deploy   starts common/deploy's deploy workflow (service nova-client) with
+#            bin/run-and-follow and follows its log. On the deploy runner,
+#            common/deploy checks the tag and CI again, then goes board by
+#            board, in services.json's order, over tailscale ssh as
+#            nova-deploy. Each board runs nova-client-deploy <tag> (lime/ansible
+#            role nova_client_deploy), which checks the tag again, waits for
+#            the client to be idle, restarts it and rolls back if it does not
+#            stay up. The first board that fails stops the rest
+#            (common/homelab#119).
 #
 # Dispatch with a tag to re-run either half for a tag pushed earlier, and with
 # `hosts` to deploy to some boards only. Never on pull requests: the deploy
-# runner runs whatever a workflow says, so only tags on main reach it.
+# job holds DEPLOY_TOKEN, so only tags on main reach it.
 name: release
 
 on:
@@ -29,7 +31,7 @@ on:
         description: Release tag (X.Y.Z), already on main
         required: true
       hosts:
-        description: Boards to deploy to, space-separated (default NOVA_DEPLOY_HOSTS)
+        description: Boards to deploy to, space-separated (default all of common/deploy's list for nova-client)
         required: false
       deploy:
         description: Deploy to the boards (false publishes the notes only)
@@ -98,32 +100,36 @@ jobs:
   deploy:
     needs: gate
     if: ${{ github.event_name == 'push' || inputs.deploy }}
-    runs-on: novadeploy
-    # The gate is done; each board may wait up to 20 minutes for its client
-    # to be idle.
-    timeout-minutes: 90
-    env:
-      HOSTS: ${{ inputs.hosts || vars.NOVA_DEPLOY_HOSTS }}
+    runs-on: ubuntu-latest
+    # Above FOLLOW_TIMEOUT below.
+    timeout-minutes: 175
     steps:
-      - name: Deploy, board by board
-        # Host mode: no node, so no `uses:`; plain shell as gitea-runner.
+      - name: Fetch bin/run-and-follow from common/deploy, pinned
+        env:
+          # A commit of common/deploy and the sha256 of the script at that commit. To move
+          # the pin: change both in one PR, after reading the script's diff.
+          DEPLOY_COMMIT: 3271b4ed6bc7bf58730063f7df4152cf38de129f
+          RUN_AND_FOLLOW_SHA256: 23ae9ee3e6d8174691adff7fd49d320d9104ffeebe0c04c1d21308df9841d213
+          SERVER: ${{ github.server_url }}
         run: |
-          [ -n "$HOSTS" ] || { echo "set the repository variable NOVA_DEPLOY_HOSTS (e.g. sj-vtr.taild204f.ts.net bbs12-hl.taild204f.ts.net bbs10-hl.taild204f.ts.net)" >&2; exit 1; }
-          for host in $HOSTS; do
-            echo "::group::$host"
-            if ! ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 \
-                   "nova-deploy@$host" nova-client-deploy "$TAG"; then
-              echo "::endgroup::"
-              echo "STOPPED at $host; the boards after it were not touched" >&2
-              exit 1
-            fi
-            echo "::endgroup::"
-          done
+          set -eu
+          curl -fsS --max-time 60 -o run-and-follow \
+            "$SERVER/common/deploy/raw/commit/$DEPLOY_COMMIT/bin/run-and-follow"
+          echo "$RUN_AND_FOLLOW_SHA256  run-and-follow" | sha256sum -c -
+          chmod 0755 run-and-follow
 
-      - name: Where each board stands
-        if: always()
+      - name: Deploy, board by board (common/deploy)
+        env:
+          # A token that may dispatch workflows in common/deploy.
+          DEPLOY_TOKEN: ${{ secrets.DEPLOY_TOKEN }}
+          GITEA_URL: ${{ github.server_url }}
+          # Empty: every board common/deploy lists for nova-client, in its order.
+          HOSTS: ${{ inputs.hosts }}
+          # The deploy runner does one job at a time. This deploy may take 95 minutes (each
+          # board may wait 20 for its client to be idle), and another may be ahead of it.
+          # Gitea stops any job after 3 hours, so this follows for 170 minutes at most; if
+          # it gives up, the deploy itself goes on (common/deploy's run page shows it).
+          FOLLOW_TIMEOUT: "10200"
         run: |
-          for host in $HOSTS; do
-            ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 \
-                "nova-deploy@$host" nova-client-deploy status || echo "[$host] unreachable"
-          done
+          set -eu
+          exec python3 -I run-and-follow deploy.yml service=nova-client "version=$TAG" "hosts=$HOSTS"

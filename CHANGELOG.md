@@ -19,6 +19,14 @@ Python-only release, which is the code that had been running in production.
   and warns that relative paths in a config follow the working directory, not
   the config file.
 
+### Changed
+
+- **Releases deploy through common/deploy** (common/homelab#119). The release
+  workflow's `deploy` job no longer needs its own runner on novahub-hl: it starts
+  common/deploy's deploy workflow and follows it. The boards, and the order they
+  go in, are now in common/deploy's `services.json`, not the `NOVA_DEPLOY_HOSTS`
+  variable. Nothing in the client itself changes.
+
 ### Fixed
 
 - `--validate` on Python 3.14 and later: a game folder behind a folder the

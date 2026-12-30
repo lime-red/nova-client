@@ -7,10 +7,18 @@ Pushing a release tag (bare `X.Y.Z`, on main) is the whole release:
 |---|---|---|
 | `gate` | any runner | The tag is `X.Y.Z`, `VERSION` at the tag agrees, the tag is on main, and every "Nova Client Tests" job passed on its commit (`gate.py`, which waits up to 45 min while they still run). |
 | `notes` | any runner | `tools/release.sh <tag>`: the tag's CHANGELOG.md section as the gitea release, then the GitHub one once the push mirror has carried the tag there. Each side is tried even if the other fails; a refused or missing token fails the job, with the reason, but does not stop the deploy. |
-| `deploy` | novahub-hl (`novadeploy`) | Board by board, in the order of `NOVA_DEPLOY_HOSTS`, `ssh nova-deploy@<board> nova-client-deploy <tag>`. The first board that fails stops the rest. |
+| `deploy` | any runner | Starts common/deploy's `deploy.yml` (service `nova-client`, `version` the tag) with its `bin/run-and-follow`, pinned by commit and sha256, and follows the log. On its deploy runner (gitea-deploy-hl), common/deploy checks the tag and the tests again, then goes board by board, in its `services.json` order: `ssh nova-deploy@<board> nova-client-deploy <tag>`, then `status` for every board. The first board that fails stops the rest. |
 
 Dispatch the workflow with a tag to re-run it for an older tag. Set `deploy: false`
-to publish only the notes, and `hosts` to deploy to some boards only, or in a different order.
+to publish only the notes, and `hosts` to deploy to some of common/deploy's boards
+only (they still go in its order). A deploy can also be started from common/deploy's
+Actions tab: `deploy.yml`, service `nova-client`, `version` the tag.
+
+The boards, their account and command, and the check that the tests passed live in
+common/deploy's `services.json`; adding a board is a PR there (common/homelab#119).
+The follow gives up after 170 minutes, below Gitea's 3-hour job limit. A deploy queued
+behind another can take longer than that; it goes on, and common/deploy's run page shows
+how it ends.
 
 ## What a board does with it
 
@@ -36,6 +44,21 @@ checkout back and restarts onto it.
 | sj-vtr (SJ) | eqx | /opt/eqx/nova-client | eqx-nova |
 | bbs12-hl (DBZ) | lime | ~lime/nova-client | nova-client |
 | bbs10-hl (Eclipse) | lime | ~lime/nova-client | nova-client |
+
+## Repository secrets
+
+- `DEPLOY_TOKEN`: a token allowed to dispatch workflows in common/deploy and read
+  their runs and logs (the `deploy` job).
+- `GH_RELEASE_TOKEN`: a fine-grained GitHub token for lime-red/nova-client with
+  Contents: read and write (the `notes` job).
+- `RELEASE_TOKEN`: only needed if the job's own token is refused when it creates
+  the gitea release. Gitea rejects secret names that start with `GITEA_` or
+  `GITHUB_`; the workflow hands this one to `release.sh` as `GITEA_TOKEN`.
+
+## The old route, on novahub-hl
+
+Until common/homelab#119 retires it, the runner below is still installed but no job
+uses it any more. "Who may do what" and "Setting it up" below describe that route.
 
 ## Who may do what
 
@@ -81,13 +104,7 @@ gets there can only move a client between release tags that are on main.
      `sj-vtr.taild204f.ts.net bbs12-hl.taild204f.ts.net bbs10-hl.taild204f.ts.net`.
      List only boards whose client should run: a board whose unit is disabled
      or stopped (bbs11-hl, SJ's standby) is refused before anything changes,
-     and that stops the boards after it;
-   - secret `GH_RELEASE_TOKEN`: a fine-grained GitHub token for
-     lime-red/nova-client with Contents: read and write;
-   - secret `RELEASE_TOKEN`: only needed if the job's own token is refused when
-     it creates the gitea release. Gitea rejects secret names that start with
-     `GITEA_` or `GITHUB_`; the workflow hands this one to `release.sh` as
-     `GITEA_TOKEN`.
+     and that stops the boards after it. The secrets are in "Repository secrets" above.
 
 Until the runner exists, `deploy` jobs wait in the queue for `novadeploy`. The
 gate and the notes run regardless.
