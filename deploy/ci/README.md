@@ -45,6 +45,16 @@ checkout back and restarts onto it.
 | bbs12-hl (DBZ) | lime | ~lime/nova-client | nova-client |
 | bbs10-hl (Eclipse) | lime | ~lime/nova-client | nova-client |
 
+## Repository secrets
+
+- `DEPLOY_TOKEN`: a token allowed to dispatch workflows in common/deploy and read
+  their runs and logs (the `deploy` job).
+- `GH_RELEASE_TOKEN`: a fine-grained GitHub token for lime-red/nova-client with
+  Contents: read and write (the `notes` job).
+- `RELEASE_TOKEN`: only needed if the job's own token is refused when it creates
+  the gitea release. Gitea rejects secret names that start with `GITEA_` or
+  `GITHUB_`; the workflow hands this one to `release.sh` as `GITEA_TOKEN`.
+
 ## The old route, on novahub-hl
 
 Until common/homelab#119 retires it, the runner below is still installed but no job
@@ -94,13 +104,7 @@ gets there can only move a client between release tags that are on main.
      `sj-vtr.taild204f.ts.net bbs12-hl.taild204f.ts.net bbs10-hl.taild204f.ts.net`.
      List only boards whose client should run: a board whose unit is disabled
      or stopped (bbs11-hl, SJ's standby) is refused before anything changes,
-     and that stops the boards after it;
-   - secret `GH_RELEASE_TOKEN`: a fine-grained GitHub token for
-     lime-red/nova-client with Contents: read and write;
-   - secret `RELEASE_TOKEN`: only needed if the job's own token is refused when
-     it creates the gitea release. Gitea rejects secret names that start with
-     `GITEA_` or `GITHUB_`; the workflow hands this one to `release.sh` as
-     `GITEA_TOKEN`.
+     and that stops the boards after it. The secrets are in "Repository secrets" above.
 
 Until the runner exists, `deploy` jobs wait in the queue for `novadeploy`. The
 gate and the notes run regardless.
