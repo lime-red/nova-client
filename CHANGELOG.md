@@ -7,6 +7,13 @@ Python-only release, which is the code that had been running in production.
 
 ## [Unreleased]
 
+### Removed
+
+- **The deploy runner's files** (`deploy/ci/install.sh`, `config.yaml`,
+  `act-runner.service`): since 0.9.0 releases deploy through common/deploy, and
+  novahub-hl's runner is being retired (common/homelab#119). `deploy/ci/README.md`
+  now says who may do what on the new route and how to add a board.
+
 ## [0.9.0] — 2026-12-30
 
 Several daemons on one host now share the work: `maintenance_lock` makes their game runs
