@@ -1,0 +1,577 @@
+"""One config, several client identities (#79).
+
+A local league is two copies of one league on one BBS, each a member of the
+hub under its own client ID. [clients.<name>] holds each identity's
+credentials and BBS name; [leagues.<game>.<number>.<name>] is that client's
+copy. No suffix, and no [clients] at all, is the default identity, so a config
+from before this change means what it always did.
+"""
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+import daemon as daemon_module  # noqa: E402
+from client import NovaHubClient  # noqa: E402
+from game_runner import RUN_LOG_NAME, GameRunner, GameRunResult  # noqa: E402
+from identities import DEFAULT, identities, leagues  # noqa: E402
+from validator import ClientValidator  # noqa: E402
+
+import toml  # noqa: E402
+
+NO_ENV = {}
+
+
+def _parse(text):
+    return toml.loads(text)
+
+
+LOCAL = """
+[hub]
+url = "https://hub.example"
+
+[clients.default]
+client_id = "nonprod"
+client_secret = "s0"
+bbs_name = "SJ eqx-hl #1"
+
+[clients.sj1]
+client_id = "sj_local_1"
+client_secret = "s1"
+bbs_name = "SJ Local 1"
+
+[clients.sj2]
+client_id = "sj_local_2"
+client_secret = "s2"
+
+[leagues.IB.902]
+bbs_index = 2
+
+[leagues.BRE.901.sj1]
+bbs_index = 2
+
+[leagues.BRE.901.sj2]
+bbs_index = 3
+"""
+
+
+# -- reading the config ---------------------------------------------------------------
+
+def test_a_config_without_clients_is_what_it_always_was():
+    config = _parse("""
+[hub]
+url = "https://hub.example"
+client_id = "c"
+client_secret = "s"
+[bbs]
+name = "My BBS"
+[leagues.BRE.555]
+bbs_index = 2
+""")
+    found = identities(config, NO_ENV)
+    assert list(found) == [DEFAULT]
+    assert (found[DEFAULT].client_id, found[DEFAULT].bbs_name) == ("c", "My BBS")
+    [league] = leagues(config)
+    assert (league.identity, league.key, league.section) == (DEFAULT, "BRE_555", "leagues.BRE.555")
+    # The table itself, so a change made to the config shows through
+    assert league.config is config["leagues"]["BRE"]["555"]
+
+
+def test_each_client_signs_in_as_itself_and_suffixes_name_its_copies():
+    config = _parse(LOCAL)
+    found = identities(config, NO_ENV)
+    assert list(found) == ["default", "sj1", "sj2"]
+    assert found["sj1"].client_id == "sj_local_1"
+    assert found["sj1"].bbs_name == "SJ Local 1"
+    assert found["sj2"].bbs_name == "SJ eqx-hl #1"  # left out: the default's
+    keys = {lg.key: lg.config["bbs_index"] for lg in leagues(config)}
+    assert keys == {"IB_902": 2, "BRE_901@sj1": 2, "BRE_901@sj2": 3}
+
+
+def test_a_league_table_can_hold_the_default_copy_and_another_clients():
+    config = _parse(LOCAL + "\n[leagues.BRE.901]\nbbs_index = 4\n")
+    found = {(lg.identity, lg.config["bbs_index"]) for lg in leagues(config)
+             if lg.game_type == "BRE"}
+    assert found == {("default", 4), ("sj1", 2), ("sj2", 3)}
+
+
+@pytest.mark.parametrize("extra, message", [
+    ("[leagues.BRE.901.sj3]\nbbs_index = 4\n", r"\[leagues.BRE.901.sj3\] names no client"),
+    ("[leagues.BRE.901.default]\nbbs_index = 4\n", "the default client needs no suffix"),
+    ('[clients."s j"]\nclient_id = "x"\nclient_secret = "y"\n', "may only have letters"),
+    ('[clients.sj3]\nclient_id = "x"\n', r"\[clients.sj3\] needs client_secret"),
+    ('[clients.sj3]\nclient_id = "sj_local_1"\nclient_secret = "y"\n', "same client_id"),
+])
+def test_mistakes_in_clients_are_refused(extra, message):
+    with pytest.raises(ValueError, match=message):
+        identities(_parse(LOCAL + extra), NO_ENV)
+
+
+def test_the_default_set_in_both_places_is_refused():
+    both = LOCAL.replace('url = "https://hub.example"',
+                         'url = "https://hub.example"\nclient_id = "c"')
+    with pytest.raises(ValueError, match="set twice"):
+        identities(_parse(both), NO_ENV)
+    named_twice = LOCAL + '\n[bbs]\nname = "Old"\n'
+    with pytest.raises(ValueError, match="BBS name is set twice"):
+        identities(_parse(named_twice), NO_ENV)
+
+
+def test_a_league_without_a_suffix_needs_a_default_client():
+    config = LOCAL.replace('[clients.default]\nclient_id = "nonprod"\nclient_secret = "s0"\n'
+                           'bbs_name = "SJ eqx-hl #1"\n', "")
+    with pytest.raises(ValueError, match=r"\[leagues.IB.902\] use it"):
+        identities(_parse(config), NO_ENV)
+    # Without one, only the named clients
+    only_named = config.replace("[leagues.IB.902]\nbbs_index = 2\n", "")
+    assert list(identities(_parse(only_named), NO_ENV)) == ["sj1", "sj2"]
+
+
+def test_the_environment_overrides_the_default_client_only():
+    found = identities(_parse(LOCAL), {"HUB_CLIENT_ID": "from-env", "HUB_CLIENT_SECRET": "e"})
+    assert found["default"].client_id == "from-env"
+    assert found["sj1"].client_id == "sj_local_1"
+
+
+# -- syncing against a hub ----------------------------------------------------------
+
+def _local_config(tmp_path, url, extra=""):
+    dirs = {}
+    for name in ("d", "a", "b"):
+        for kind in ("in", "out"):
+            dirs[name + kind] = tmp_path / f"{name}_{kind}"
+            dirs[name + kind].mkdir()
+    path = tmp_path / "config.toml"
+    path.write_text(f"""
+[hub]
+url = "{url}"
+
+[clients.default]
+client_id = "main_client"
+client_secret = "main_secret"
+bbs_name = "Main BBS"
+
+[clients.sj1]
+client_id = "sj_local_1"
+client_secret = "secret1"
+bbs_name = "SJ Local 1"
+
+[clients.sj2]
+client_id = "sj_local_2"
+client_secret = "secret2"
+bbs_name = "SJ Local 2"
+
+[sync]
+metrics_file = "{tmp_path / 'metrics.json'}"
+
+[daemon]
+sync_interval = 3600
+maintenance_interval = 3600
+recon_request = false
+
+[leagues.BRE.777]
+bbs_index = 2
+inbound_dir = "{dirs['din']}"
+outbound_dir = "{dirs['dout']}"
+
+[leagues.BRE.555.sj1]
+bbs_index = 2
+inbound_dir = "{dirs['ain']}"
+outbound_dir = "{dirs['aout']}"
+
+[leagues.BRE.555.sj2]
+bbs_index = 3
+inbound_dir = "{dirs['bin']}"
+outbound_dir = "{dirs['bout']}"
+{extra}""")
+    return str(path), dirs
+
+
+def _register(storage):
+    storage.add_client("main_client", "main_secret", "Main BBS",
+                       [{"league_id": "777B", "bbs_index": 2}])
+    storage.add_client("sj_local_1", "secret1", "SJ Local 1",
+                       [{"league_id": "555B", "bbs_index": 2}])
+    storage.add_client("sj_local_2", "secret2", "SJ Local 2",
+                       [{"league_id": "555B", "bbs_index": 3}])
+
+
+@pytest.mark.asyncio
+async def test_one_sync_carries_a_packet_from_one_copy_to_the_other(
+        mock_server_url, mock_storage, tmp_path):
+    _register(mock_storage)
+    config, dirs = _local_config(tmp_path, mock_server_url)
+    (dirs["aout"] / "555B0203.001").write_bytes(b"from copy 2 to copy 3")
+    tokens = {}
+
+    client = NovaHubClient(config, token_cache=tokens)
+    assert await client.run() == 0
+
+    # sj1 sent it as BBS 2; sj2, later in the same pass, fetched it as BBS 3
+    assert not (dirs["aout"] / "555B0203.001").exists()
+    assert (dirs["bin"] / "555B0203.001").read_bytes() == b"from copy 2 to copy 3"
+    metrics = json.loads((tmp_path / "metrics.json").read_text())
+    assert metrics["leagues"]["BRE_555@sj1"]["uploaded"] == 1
+    assert metrics["leagues"]["BRE_555@sj2"]["downloaded"] == 1
+    assert metrics["leagues"]["BRE_555@sj2"]["client"] == "sj2"
+    assert "client" not in metrics["leagues"]["BRE_777"]
+    # A token each, kept for the next sync
+    assert set(tokens) == {"default", "sj1", "sj2"}
+    assert len({t["access_token"] for t in tokens.values()}) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_client_the_hub_refuses_does_not_stop_the_others(
+        mock_server_url, mock_storage, tmp_path):
+    _register(mock_storage)
+    mock_storage.clients["sj_local_1"]["secret"] = "changed on the hub"
+    config, dirs = _local_config(tmp_path, mock_server_url)
+    mock_storage.packets.clear()
+    (dirs["bout"] / "555B0302.001").write_bytes(b"from copy 3")
+
+    client = NovaHubClient(config)
+    assert await client.run() == 1  # an error, for sj1
+    assert not (dirs["bout"] / "555B0302.001").exists()  # sj2 still synced
+    assert any("for sj1" in e["message"] for e in client.metrics["errors"])
+
+
+@pytest.mark.asyncio
+async def test_test_connection_checks_every_client(mock_server_url, mock_storage, tmp_path, capsys):
+    _register(mock_storage)
+    config, _ = _local_config(tmp_path, mock_server_url)
+    assert await NovaHubClient(config).check_connection() == 0
+    out = capsys.readouterr().out
+    for client_id in ("main_client", "sj_local_1", "sj_local_2"):
+        assert f"as {client_id}" in out
+    assert out.count("Connection test passed.") == 3
+
+
+@pytest.mark.asyncio
+async def test_test_connection_compares_each_clients_own_bbs_name(
+        mock_server_url, mock_storage, tmp_path, capsys):
+    _register(mock_storage)
+    mock_storage.clients["sj_local_2"]["bbs_name"] = "Someone Else"
+    config, _ = _local_config(tmp_path, mock_server_url)
+    await NovaHubClient(config).check_connection()
+    out = capsys.readouterr().out
+    assert "clients.sj2.bbs_name is 'SJ Local 2', but the hub has 'Someone Else'" in out
+    assert out.count("WARNING") == 1
+
+
+# -- maintenance and the daemon -----------------------------------------------------
+
+def _with_games(config, tmp_path):
+    text = Path(config).read_text()
+    for section, folder in (("[leagues.BRE.555.sj1]", "bre_sj1"), ("[leagues.BRE.555.sj2]", "bre_sj2")):
+        (tmp_path / folder).mkdir()
+        text = text.replace(section + "\n", f'{section}\ngame_folder = "{tmp_path / folder}"\n')
+    Path(config).write_text(text)
+    return config
+
+
+@pytest.mark.asyncio
+async def test_each_copy_runs_its_own_maintenance_one_after_the_other(tmp_path, monkeypatch):
+    config = _with_games(_local_config(tmp_path, "http://127.0.0.1:9")[0], tmp_path)
+    runner = GameRunner(toml.load(config))
+    ran = []
+
+    async def run(game_type, league_id, league_config, timeout, identity=DEFAULT):
+        ran.append((game_type, league_id, identity, Path(league_config["game_folder"]).name))
+        return GameRunResult(success=True, game_type=game_type, league_id=league_id, command="x")
+
+    monkeypatch.setattr(runner, "run_maintenance", run)
+    results = await runner.run_all_maintenance()
+    assert ran == [("BRE", "555", "sj1", "bre_sj1"), ("BRE", "555", "sj2", "bre_sj2")]
+    assert set(results) == {"BRE_555@sj1", "BRE_555@sj2"}
+    assert set(await runner.run_all_maintenance(only={"BRE_555@sj2"})) == {"BRE_555@sj2"}
+
+
+def test_a_copys_run_log_names_its_client_and_is_pruned_like_any():
+    assert RUN_LOG_NAME.fullmatch("BRE_555@sj1_20261231_101500.log")
+    assert RUN_LOG_NAME.fullmatch("BRE_555_20261231_101500.log")
+    assert not RUN_LOG_NAME.fullmatch("BRE_555@../x_20261231_101500.log")
+
+
+def test_the_daemon_maintains_and_requests_recon_for_each_copy(tmp_path):
+    config = _with_games(_local_config(tmp_path, "http://127.0.0.1:9")[0], tmp_path)
+    Path(config).write_text(Path(config).read_text().replace("recon_request = false", "recon_request = true"))
+    d = daemon_module.NovaDaemon(config)
+    assert set(d._maintained()) == {"BRE_555@sj1", "BRE_555@sj2"}
+    assert set(d._requesting()) == {"BRE_555@sj1", "BRE_555@sj2"}
+    assert d._due_on_download({"BRE_555@sj2": {"downloaded": 1}, "BRE_777": {"downloaded": 1}}) \
+        == {"BRE_555@sj2"}
+
+
+@pytest.mark.asyncio
+async def test_the_daemon_queues_recon_requests_as_each_copy(tmp_path, monkeypatch):
+    config = _with_games(_local_config(tmp_path, "http://127.0.0.1:9")[0], tmp_path)
+    Path(config).write_text(Path(config).read_text().replace("recon_request = false", "recon_request = true"))
+    d = daemon_module.NovaDaemon(config)
+    runs = []
+
+    async def fake_run(game_type, league_id, league_config, timeout=300.0, args=None,
+                       what="maintenance", identity=DEFAULT):
+        runs.append((league_id, identity, what))
+        return GameRunResult(success=True, game_type=game_type, league_id=league_id, command="")
+
+    monkeypatch.setattr(d.game_runner, "run_maintenance", fake_run)
+    await d._run_recon_requests()
+    assert sorted(runs) == [("555", "sj1", "recon request"), ("555", "sj2", "recon request")]
+
+
+def _quiet_daemon(config):
+    d = daemon_module.NovaDaemon(config)
+    d.logged = []
+    d.log = lambda level, msg: d.logged.append((level, msg))
+    return d
+
+
+def test_a_packet_sent_in_a_shared_league_asks_for_one_more_sync(tmp_path):
+    d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
+    d._nudge({"BRE_555@sj1": {"uploaded": 1}})
+    assert d._sync_now.is_set()
+    assert any("syncing again now" in msg for _, msg in d.logged)
+
+
+def test_a_packet_in_a_league_no_other_client_plays_asks_for_nothing(tmp_path):
+    d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
+    d._nudge({"BRE_777": {"uploaded": 1}, "BRE_555@sj2": {"downloaded": 1}})
+    assert not d._sync_now.is_set()
+
+
+@pytest.mark.asyncio
+async def test_a_sync_asked_for_that_way_never_asks_again(tmp_path, monkeypatch):
+    d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
+
+    class Sent:
+        metrics = {"total_uploaded": 1, "total_downloaded": 0, "errors": [],
+                   "leagues": {"BRE_555@sj1": {"uploaded": 1}}}
+
+        async def run(self, locked=False, upload_only=False):
+            return 0
+
+    monkeypatch.setattr(d, "_client", lambda: Sent())
+    await d._run_sync()
+    assert d._sync_now.is_set()        # the first one asks
+    d._sync_now.clear()
+    await d._run_sync()                # the one it asked for
+    assert not d._sync_now.is_set()    # does not ask again
+    await d._run_sync()                # but the next ordinary one may
+    assert d._sync_now.is_set()
+
+
+# -- validation ---------------------------------------------------------------------
+
+def _validate(tmp_path, extra=""):
+    config, _ = _local_config(tmp_path, "https://hub.example", extra)
+    validator = ClientValidator(config)
+    return validator, validator.validate()
+
+
+def test_a_local_league_config_validates(tmp_path):
+    validator, ok = _validate(tmp_path)
+    assert ok, [str(e) for e in validator.errors]
+
+
+def test_two_copies_as_one_bbs_index_are_refused(tmp_path):
+    config, _ = _local_config(tmp_path, "https://hub.example")
+    Path(config).write_text(Path(config).read_text().replace("bbs_index = 3", "bbs_index = 2"))
+    validator = ClientValidator(config)
+    assert not validator.validate()
+    assert any("are both BBS #2 of BRE 555" in str(e) for e in validator.errors)
+
+
+def test_a_suffix_naming_no_client_is_reported(tmp_path):
+    validator, ok = _validate(tmp_path, '[leagues.FE.556.sj9]\nbbs_index = 2\n')
+    assert not ok
+    assert any("names no client" in str(e) for e in validator.errors)
+
+
+def test_two_copies_sharing_a_folder_are_reported_by_section(tmp_path):
+    config, dirs = _local_config(tmp_path, "https://hub.example")
+    Path(config).write_text(Path(config).read_text().replace(str(dirs["bin"]), str(dirs["ain"])))
+    validator = ClientValidator(config)
+    assert not validator.validate()
+    assert any("BRE.555.sj1 (inbound_dir), BRE.555.sj2 (inbound_dir)" in str(e)
+               for e in validator.errors)
+
+
+def test_a_config_of_named_clients_only_needs_no_bbs_section(tmp_path):
+    config, _ = _local_config(tmp_path, "https://hub.example")
+    text = Path(config).read_text()
+    start = text.index("[clients.default]")
+    text = text[:start] + text[text.index("[clients.sj1]"):]
+    start = text.index("[leagues.BRE.777]")
+    text = text[:start] + text[text.index("[leagues.BRE.555.sj1]"):]
+    Path(config).write_text(text)
+    validator = ClientValidator(config)
+    assert validator.validate(), [str(e) for e in validator.errors]
+
+
+
+def test_the_default_in_hub_and_bbs_beside_named_clients():
+    """As eqx-hl has it: the default client written the old way."""
+    config = _parse("""
+[hub]
+url = "https://hub.example"
+client_id = "sj_nonprod_1"
+client_secret = "s0"
+
+[clients.sj1]
+bbs_name = "SJ eqx-hl Local #1"
+client_id = "sj_local_1"
+client_secret = "s1"
+
+[bbs]
+name = "SJ eqx-hl #1"
+
+[leagues.IB.902]
+bbs_index = 2
+
+[leagues.BRE.013.sj1]
+bbs_index = 2
+""")
+    found = identities(config, NO_ENV)
+    assert [(i.name, i.client_id, i.bbs_name) for i in found.values()] == [
+        ("default", "sj_nonprod_1", "SJ eqx-hl #1"), ("sj1", "sj_local_1", "SJ eqx-hl Local #1")]
+    assert [lg.key for lg in leagues(config)] == ["IB_902", "BRE_013@sj1"]
+
+
+# -- review fixes (#114) -------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_a_token_is_dropped_when_its_client_becomes_another_account(
+        mock_server_url, mock_storage, tmp_path):
+    _register(mock_storage)
+    config, dirs = _local_config(tmp_path, mock_server_url)
+    tokens = {}
+    assert await NovaHubClient(config, token_cache=tokens).run() == 0
+    before = tokens["sj1"]["access_token"]
+    # sj1 and sj2 swap accounts, indexes and folders
+    text = Path(config).read_text()
+    text = (text.replace('"sj_local_1"', '"@1"').replace('"sj_local_2"', '"sj_local_1"')
+            .replace('"@1"', '"sj_local_2"').replace('"secret1"', '"@s"')
+            .replace('"secret2"', '"secret1"').replace('"@s"', '"secret2"'))
+    Path(config).write_text(text)
+    assert await NovaHubClient(config, token_cache=tokens).run() == 0
+    assert tokens["sj1"]["access_token"] != before
+    assert tokens["sj1"]["owner"] == (mock_server_url, "sj_local_2")
+
+
+@pytest.mark.asyncio
+async def test_a_folder_one_copy_cannot_read_does_not_stop_the_others(
+        mock_server_url, mock_storage, tmp_path, monkeypatch):
+    _register(mock_storage)
+    config, dirs = _local_config(tmp_path, mock_server_url)
+    (dirs["bout"] / "555B0302.001").write_bytes(b"from copy 3")
+    real = NovaHubClient.upload_outbound
+
+    async def upload(self, game_type, league_number, league_config):
+        if self.identity == "sj1":
+            raise PermissionError(13, "Permission denied", league_config["outbound_dir"])
+        return await real(self, game_type, league_number, league_config)
+
+    monkeypatch.setattr(NovaHubClient, "upload_outbound", upload)
+    client = NovaHubClient(config)
+    assert await client.run() == 1
+    assert not (dirs["bout"] / "555B0302.001").exists()  # sj2 synced after it
+    assert client.metrics["leagues"]["BRE_555@sj1"]["errors"] == 1
+    [error] = client.metrics["errors"]
+    assert "[leagues.BRE.555.sj1]" in error["message"] and error["client"] == "sj1"
+    assert json.loads((tmp_path / "metrics.json").read_text())["total_uploaded"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_listing_is_counted_against_its_own_copy(
+        mock_server_url, mock_storage, tmp_path, monkeypatch):
+    _register(mock_storage)
+    config, _ = _local_config(tmp_path, mock_server_url)
+    real = NovaHubClient._request
+
+    async def request(self, method, path, *args, **kwargs):
+        if self.identity == "sj1" and path.startswith("/leagues/555B/packets"):
+            return 503, b"busy"
+        return await real(self, method, path, *args, **kwargs)
+
+    monkeypatch.setattr(NovaHubClient, "_request", request)
+    client = NovaHubClient(config)
+    assert await client.run() == 1
+    assert client.metrics["leagues"]["BRE_555@sj1"]["errors"] == 1
+    assert client.metrics["leagues"]["BRE_555@sj2"]["errors"] == 0
+    assert [e.get("client") for e in client.metrics["errors"]] == ["sj1"]
+
+
+@pytest.mark.asyncio
+async def test_with_no_leagues_every_client_still_signs_in(
+        mock_server_url, mock_storage, tmp_path):
+    _register(mock_storage)
+    mock_storage.clients["sj_local_2"]["secret"] = "changed on the hub"
+    config, _ = _local_config(tmp_path, mock_server_url)
+    text = Path(config).read_text()
+    Path(config).write_text(text[:text.index("[leagues.BRE.777]")])
+    client = NovaHubClient(config)
+    assert await client.run() == 1
+    assert client.metrics["errors"][-1]["message"] == "Failed to obtain OAuth token for sj2"
+    assert {e["client"] for e in client.metrics["errors"]} == {"sj2"}
+
+
+def test_the_daemon_follows_copies_added_to_its_config(tmp_path):
+    config = _with_games(_local_config(tmp_path, "http://127.0.0.1:9")[0], tmp_path)
+    text = Path(config).read_text()
+    start = text.index("[leagues.BRE.555.sj2]")
+    Path(config).write_text(text[:start])
+    d = daemon_module.NovaDaemon(config)
+    assert set(d._maintained()) == {"BRE_555@sj1"}
+    Path(config).write_text(text)
+    d._client()
+    assert set(d._maintained()) == {"BRE_555@sj1", "BRE_555@sj2"}
+    assert d.game_runner.config is d.config  # so maintenance sees it too
+    # An edit the daemon would refuse at start changes nothing
+    Path(config).write_text(text + "\nrecon_request = 1\n")
+    with pytest.raises(ValueError, match="recon_request must be true or false"):
+        d._client()
+    assert set(d._maintained()) == {"BRE_555@sj1", "BRE_555@sj2"}
+
+
+def test_the_nudge_knows_one_league_however_its_game_is_spelt(tmp_path):
+    config = _local_config(tmp_path, "http://127.0.0.1:9")[0]
+    Path(config).write_text(Path(config).read_text().replace("[leagues.BRE.555.sj2]", "[leagues.bre.555.sj2]"))
+    d = _quiet_daemon(config)
+    d._nudge({"bre_555@sj2": {"uploaded": 1}})
+    assert d._sync_now.is_set()
+
+
+def test_a_list_for_a_bbs_index_is_reported_not_a_crash(tmp_path):
+    config, _ = _local_config(tmp_path, "https://hub.example")
+    Path(config).write_text(Path(config).read_text().replace("bbs_index = 3", "bbs_index = [3]"))
+    validator = ClientValidator(config)
+    assert not validator.validate()
+    assert any("bbs_index" in str(e) for e in validator.errors)
+
+
+def test_a_removed_copy_leaves_no_waiting_packets_behind(tmp_path):
+    config = _with_games(_local_config(tmp_path, "http://127.0.0.1:9")[0], tmp_path)
+    d = daemon_module.NovaDaemon(config)
+    d._unprocessed = {"BRE_555@sj1": [], "BRE_555@sj2": ["555B0203.001"]}
+    text = Path(config).read_text()
+    Path(config).write_text(text[:text.index("[leagues.BRE.555.sj2]")])
+    client = d._client()
+    assert d._unprocessed == {"BRE_555@sj1": []}
+    assert client.unprocessed is d._unprocessed
+
+
+@pytest.mark.parametrize("line", ['client_id = ["board"]', "client_id = 7"])
+def test_a_default_client_id_that_is_not_text_is_refused(line):
+    config = _parse(f"""
+[hub]
+url = "https://hub.example"
+[clients.default]
+{line}
+client_secret = "s"
+""")
+    with pytest.raises(ValueError, match=r"\[clients.default\]"):
+        identities(config, NO_ENV)

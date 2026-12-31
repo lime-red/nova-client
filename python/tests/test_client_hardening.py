@@ -311,7 +311,7 @@ outbound_dir = "{tmp_path / 'ib'}"
 def _recording_runs(daemon, monkeypatch):
     ran = []
 
-    async def run_maintenance(game_type, league_id, league_config, timeout):
+    async def run_maintenance(game_type, league_id, league_config, timeout, identity="default"):
         ran.append(f"{game_type}_{league_id}")
         return GameRunResult(success=True, game_type=game_type, league_id=league_id, command="x")
 

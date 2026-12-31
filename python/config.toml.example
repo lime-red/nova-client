@@ -6,6 +6,16 @@ client_secret = ""
 [bbs]
 name = "My BBS"
 
+# A local league (two copies of one league on this BBS, each its own member of
+# the hub) adds a client per copy and names it in the copy's league table:
+#   [clients.sj1]
+#   client_id = "..."
+#   client_secret = "..."
+#   bbs_name = "My BBS Local 1"
+#   [leagues.BRE.013.sj1]
+#   bbs_index = 2
+# See README.md, "Several clients in one config".
+
 [sync]
 sent_action = "archive"
 archive_dir = "./sent"

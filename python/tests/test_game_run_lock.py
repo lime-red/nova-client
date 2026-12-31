@@ -36,7 +36,7 @@ def _setup(tmp_path, monkeypatch):
     runner.is_windows = False
     seen = {}
 
-    async def fake_run(game_type, league_id, league_config, timeout):
+    async def fake_run(game_type, league_id, league_config, timeout, log_stem=None):
         lock = game / RUN_LOCK_NAME
         seen["exists"] = lock.exists()
         # The lock is an flock on another open file description, so even this

@@ -75,7 +75,7 @@ def test_the_request_runs_the_game_with_request_under_its_lock(tmp_path, monkeyp
     runs = []
 
     async def fake_run(game_type, league_id, league_config, timeout=300.0, args=None,
-                       what="maintenance"):
+                       what="maintenance", identity="default"):
         runs.append((game_type, league_id, args, what))
         return GameRunResult(success=True, game_type=game_type, league_id=league_id, command="")
 
@@ -91,7 +91,7 @@ def test_args_replace_maintenance_args_for_that_run_only(tmp_path, monkeypatch):
     runner = GameRunner({"daemon": {}})
     seen = []
 
-    async def fake_dosemu(game_type, league_id, league_config, timeout):
+    async def fake_dosemu(game_type, league_id, league_config, timeout, log_stem=None):
         seen.append(league_config["maintenance_args"])
         return GameRunResult(success=True, game_type=game_type, league_id=league_id, command="")
 

@@ -20,6 +20,7 @@ import toml
 
 from client import DEFAULT_ARCHIVE_DAYS, GAME_LETTERS, NODES_FILES, SENT_ACTIONS
 from game_runner import DEFAULT_LOG_DAYS, GameRunner, check_command, is_native
+from identities import identities as config_identities, leagues as config_leagues
 from nodes_parser import NodesFileParser
 
 
@@ -149,37 +150,64 @@ class ClientValidator:
             return False
         return True
 
+    def _leagues(self):
+        """The config's leagues with their clients, or none (and an error) if
+        a league names a client that isn't there."""
+        if getattr(self, "_parsed_leagues", None) is None:
+            try:
+                self._parsed_leagues = config_leagues(self.config)
+            except ValueError as e:
+                self.errors.append(ValidationError("Config", str(e)))
+                self._parsed_leagues = []
+        return self._parsed_leagues
+
+    def check_duplicate_copies(self) -> None:
+        """Two clients' copies of one league as the same BBS index: the hub
+        has each member once, so one copy's packets would go as the other."""
+        seen: Dict[Tuple[str, str, Any], str] = {}
+        for league in self._leagues():
+            index = league.config.get("bbs_index")
+            # An index that isn't a whole number 1-255 is reported elsewhere
+            if not league.enabled or type(index) is not int or not 1 <= index <= 255:
+                continue
+            key = (league.game_type.upper(), league.number, index)
+            if key in seen:
+                self.errors.append(ValidationError(
+                    "Config",
+                    f"[{seen[key]}] and [{league.section}] are both BBS #{index} of "
+                    f"{league.game_type} {league.number}; each copy needs its own index"))
+            else:
+                seen[key] = league.section
+
     def check_duplicate_directories(self) -> None:
         """Check for duplicate directories across all league entries"""
         assert self.config is not None  # Called after load_config succeeds
         # Track all directories used
         dir_usage: Dict[str, List[Tuple[str, str]]] = {}  # dir_path -> [(league_key, dir_type)]
 
-        leagues = self.config.get("leagues", {})
-        for game_type, game_leagues in leagues.items():
-            for league_id, league_config in game_leagues.items():
-                if not league_config.get("enabled", True):
-                    continue
+        for league in self._leagues():
+            if not league.enabled:
+                continue
+            league_config = league.config
+            league_key = league.section.split(".", 1)[1]
 
-                league_key = f"{game_type}.{league_id}"
+            # Check game_folder if present
+            game_folder = league_config.get("game_folder")
+            if game_folder:
+                abs_path = str(Path(game_folder).resolve())
+                dir_usage.setdefault(abs_path, []).append((league_key, "game_folder"))
 
-                # Check game_folder if present
-                game_folder = league_config.get("game_folder")
-                if game_folder:
-                    abs_path = str(Path(game_folder).resolve())
-                    dir_usage.setdefault(abs_path, []).append((league_key, "game_folder"))
+            # Check outbound_dir
+            outbound_dir = league_config.get("outbound_dir")
+            if outbound_dir:
+                abs_path = str(Path(outbound_dir).resolve())
+                dir_usage.setdefault(abs_path, []).append((league_key, "outbound_dir"))
 
-                # Check outbound_dir
-                outbound_dir = league_config.get("outbound_dir")
-                if outbound_dir:
-                    abs_path = str(Path(outbound_dir).resolve())
-                    dir_usage.setdefault(abs_path, []).append((league_key, "outbound_dir"))
-
-                # Check inbound_dir
-                inbound_dir = league_config.get("inbound_dir")
-                if inbound_dir:
-                    abs_path = str(Path(inbound_dir).resolve())
-                    dir_usage.setdefault(abs_path, []).append((league_key, "inbound_dir"))
+            # Check inbound_dir
+            inbound_dir = league_config.get("inbound_dir")
+            if inbound_dir:
+                abs_path = str(Path(inbound_dir).resolve())
+                dir_usage.setdefault(abs_path, []).append((league_key, "inbound_dir"))
 
         # Report duplicates
         for dir_path, usages in dir_usage.items():
@@ -192,9 +220,10 @@ class ClientValidator:
                     )
                 )
 
-    def validate_nodes_file(self, game_type: str, league_id: str, league_config: dict) -> None:
+    def validate_nodes_file(self, game_type: str, league_id: str, league_config: dict,
+                            client: str = "default") -> None:
         """Validate nodes.dat file for a league"""
-        league_key = f"{game_type}.{league_id}"
+        league_key = f"{game_type}.{league_id}" + ("" if client == "default" else f".{client}")
 
         # Determine game folder
         game_folder = league_config.get("game_folder")
@@ -285,14 +314,17 @@ class ClientValidator:
             )
             return
 
-        # Get BBS name from config
+        # The BBS name of the client this copy syncs as (#79)
         assert self.config is not None  # Called after load_config succeeds
-        bbs_name = self.config.get("bbs", {}).get("name")
+        identity = getattr(self, "_identities", {}).get(client)
+        bbs_name = identity.bbs_name if identity else self.config.get("bbs", {}).get("name")
         if not bbs_name:
+            where = ("[bbs] section" if client == "default" and "clients" not in self.config
+                     else f"[bbs] name, [clients.default] bbs_name or [clients.{client}] bbs_name")
             self.errors.append(
                 ValidationError(
                     "Config",
-                    f"{league_key}: BBS name not configured in [bbs] section"
+                    f"{league_key}: BBS name not configured in {where}"
                 )
             )
             return
@@ -351,15 +383,27 @@ class ClientValidator:
             return
         if not hub.get("url"):
             self.errors.append(ValidationError("Config", "hub.url not configured"))
-        for key, env in (("client_id", "HUB_CLIENT_ID"), ("client_secret", "HUB_CLIENT_SECRET")):
-            if not (os.getenv(env) or hub.get(key)):
-                self.errors.append(
-                    ValidationError("Config", f"hub.{key} not configured (nor {env} in the environment)")
-                )
+        if "clients" not in self.config:
+            # The single-client config, as it has always been
+            missing = False
+            for key, env in (("client_id", "HUB_CLIENT_ID"), ("client_secret", "HUB_CLIENT_SECRET")):
+                if not (os.getenv(env) or hub.get(key)):
+                    missing = True
+                    self.errors.append(
+                        ValidationError("Config", f"hub.{key} not configured (nor {env} in the environment)")
+                    )
+            if missing:
+                return
+        # The clients (#79): what client.py would refuse to start with
+        try:
+            self._identities = config_identities(self.config)
+        except ValueError as e:
+            self.errors.append(ValidationError("Config", str(e)))
 
-    def validate_league(self, game_type: str, league_id: str, league_config: dict) -> None:
+    def validate_league(self, game_type: str, league_id: str, league_config: dict,
+                        client: str = "default") -> None:
         """What client.py would refuse to start with, and commands it would not run"""
-        league_key = f"{game_type}.{league_id}"
+        league_key = f"{game_type}.{league_id}" + ("" if client == "default" else f".{client}")
         if game_type.upper() not in GAME_LETTERS:
             self.errors.append(
                 ValidationError("Config", f"{league_key}: unknown game '{game_type}' (use BRE, FE or IB)")
@@ -405,8 +449,9 @@ class ClientValidator:
 
         assert self.config is not None  # load_config succeeded
 
-        # Check required sections
-        if "bbs" not in self.config:
+        # Check required sections. With [clients] (#79) each client may name
+        # its BBS itself, and a missing name is reported by league below.
+        if "bbs" not in self.config and "clients" not in self.config:
             self.errors.append(ValidationError("Config", "Missing [bbs] section"))
             return False
 
@@ -459,47 +504,45 @@ class ClientValidator:
                     )
 
         # Validate each enabled league
-        leagues = self.config.get("leagues", {})
         enabled_count = 0
 
-        for game_type, game_leagues in leagues.items():
-            for league_id, league_config in game_leagues.items():
-                if not league_config.get("enabled", True):
-                    continue
+        for league in self._leagues():
+            if not league.enabled:
+                continue
+            game_type, league_id, league_config = league.game_type, league.number, league.config
+            enabled_count += 1
+            league_key = league.section.split(".", 1)[1]  # BRE.555, BRE.013.sj1
+            self.validate_league(game_type, league_id, league_config, league.identity)
 
-                enabled_count += 1
-                league_key = f"{game_type}.{league_id}"
-                self.validate_league(game_type, league_id, league_config)
+            # Validate directories
+            game_folder = league_config.get("game_folder")
+            if game_folder:
+                self.validate_directory(game_folder, "game_folder", league_key)
 
-                # Validate directories
-                game_folder = league_config.get("game_folder")
-                if game_folder:
-                    self.validate_directory(game_folder, "game_folder", league_key)
-
-                outbound_dir = league_config.get("outbound_dir")
-                if outbound_dir:
-                    self.validate_directory(outbound_dir, "outbound_dir", league_key)
-                else:
-                    self.errors.append(
-                        ValidationError(
-                            "Config",
-                            f"{league_key}: outbound_dir not configured"
-                        )
+            outbound_dir = league_config.get("outbound_dir")
+            if outbound_dir:
+                self.validate_directory(outbound_dir, "outbound_dir", league_key)
+            else:
+                self.errors.append(
+                    ValidationError(
+                        "Config",
+                        f"{league_key}: outbound_dir not configured"
                     )
+                )
 
-                inbound_dir = league_config.get("inbound_dir")
-                if inbound_dir:
-                    self.validate_directory(inbound_dir, "inbound_dir", league_key)
-                else:
-                    self.errors.append(
-                        ValidationError(
-                            "Config",
-                            f"{league_key}: inbound_dir not configured"
-                        )
+            inbound_dir = league_config.get("inbound_dir")
+            if inbound_dir:
+                self.validate_directory(inbound_dir, "inbound_dir", league_key)
+            else:
+                self.errors.append(
+                    ValidationError(
+                        "Config",
+                        f"{league_key}: inbound_dir not configured"
                     )
+                )
 
-                # Validate nodes file
-                self.validate_nodes_file(game_type, league_id, league_config)
+            # Validate nodes file
+            self.validate_nodes_file(game_type, league_id, league_config, league.identity)
 
         if enabled_count == 0:
             self.warnings.append(
@@ -513,6 +556,7 @@ class ClientValidator:
 
         # Check for duplicate directories
         self.check_duplicate_directories()
+        self.check_duplicate_copies()
 
         return len(self.errors) == 0
 

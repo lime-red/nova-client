@@ -37,6 +37,7 @@ import toml
 
 from _version import __version__
 from client import NovaHubClient, unprocessed_packets
+from identities import League, identities as config_identities, leagues as config_leagues
 from instance_lock import InstanceLock
 from game_runner import DEFAULT_LOG_DAYS, GameRunner, GameRunResult
 
@@ -77,6 +78,13 @@ class NovaDaemon:
         self._sync_now = asyncio.Event()
         self.sync_trigger = Path(str(config_path) + ".sync")
         self._stuck_trigger: Optional[float] = None  # mtime of one we could not delete
+
+        # Local leagues (#79): after a sync sends a packet in a league that
+        # another of this daemon's clients also plays, sync once more at once,
+        # so that client fetches it now rather than a sync_interval later. A
+        # sync started that way never asks again, or two copies answering each
+        # other would keep the daemon syncing.
+        self._nudged = False
 
         # Timing state
         self._last_sync: Optional[datetime] = None
@@ -157,16 +165,26 @@ class NovaDaemon:
         if not isinstance(args, str) or not args.strip():
             raise ValueError(f"daemon.recon_request_args must be a command line, got {args!r}")
 
+        NovaDaemon._check_league_switches(config)
+        return config
+
+    @staticmethod
+    def _check_league_switches(config: dict):
+        """The daemon's true/false settings, in [daemon] and in each league."""
         for setting in ("run_maintenance_on_download", "recon_request"):
-            for key, value in [("daemon", daemon.get(setting))] + [
-                (f"leagues.{game_type}.{league_id}", league_config.get(setting))
-                for game_type, leagues in config.get("leagues", {}).items()
-                for league_id, league_config in leagues.items()
+            for key, value in [("daemon", config["daemon"].get(setting))] + [
+                (league.section, league.config.get(setting))
+                for league in config_leagues(config)
             ]:
                 if value is not None and not isinstance(value, bool):
                     raise ValueError(f"{key}.{setting} must be true or false, got {value!r}")
 
-        return config
+    def _bbs_names(self) -> str:
+        """Every client's BBS name, for the startup log."""
+        try:
+            return ", ".join(i.bbs_name or "(no name)" for i in config_identities(self.config).values())
+        except ValueError:
+            return "Unknown"
 
     def _on_download(self, league_config: dict) -> bool:
         """Whether packets arriving run this league's maintenance at once: the
@@ -186,7 +204,7 @@ class NovaDaemon:
         """Main daemon loop"""
         self.stats["start_time"] = datetime.now().isoformat()
         self.log("INFO", f"Nova Client Daemon {__version__} starting")
-        self.log("INFO", f"BBS: {self.config.get('bbs', {}).get('name', 'Unknown')}")
+        self.log("INFO", f"BBS: {self._bbs_names()}")
         self.log("INFO", f"Hub: {self.config.get('hub', {}).get('url', 'Unknown')}")
 
         daemon_config = self.config["daemon"]
@@ -368,12 +386,28 @@ class NovaDaemon:
 
     def _client(self) -> NovaHubClient:
         # A new client each cycle, so edits to the config take effect
-        return NovaHubClient(self.config_path, verbose=self.verbose,
-                             token_cache=self._token_cache, unprocessed=self._unprocessed)
+        client = NovaHubClient(self.config_path, verbose=self.verbose,
+                               token_cache=self._token_cache, unprocessed=self._unprocessed)
+        # Maintenance and the nudge follow the same edits (#79): a client or
+        # copy added or removed since the daemon started. The game runner
+        # holds this same dict. Checked first, so a bad edit changes nothing.
+        fresh = {**self.config, "clients": client.config.get("clients", {}),
+                 "leagues": client.config.get("leagues", {})}
+        self._check_league_switches(fresh)
+        for section in ("clients", "leagues"):
+            self.config[section] = fresh[section]
+        if self._unprocessed is not None:
+            # A copy no longer maintained can't clear what it left waiting
+            maintained = self._maintained()
+            self._unprocessed = {key: names for key, names in self._unprocessed.items()
+                                 if key in maintained}
+            client.unprocessed = self._unprocessed
+        return client
 
     async def _sync_locked(self):
         self.log("INFO", "=" * 50)
         self.log("INFO", "Starting sync cycle")
+        nudged, self._nudged = self._nudged, False
 
         try:
             client = self._client()
@@ -395,6 +429,8 @@ class NovaDaemon:
                 "INFO",
                 f"Sync complete: uploaded={uploaded}, downloaded={downloaded}, errors={errors}"
             )
+            if not nudged:
+                self._nudge(client.metrics.get("leagues", {}))
 
             # Run maintenance at once for the leagues packets arrived for, of
             # those that want it. Only those: on a board that also plays IB, a
@@ -407,7 +443,7 @@ class NovaDaemon:
                     self.log("INFO", f"Packets downloaded for {', '.join(sorted(due))}"
                                      " - triggering immediate maintenance")
                     await self._run_triggered_maintenance(due)
-                    await self._upload_replies()
+                    await self._upload_replies(nudged)
                 else:
                     self.log("INFO", "Packets downloaded - maintenance waits for its schedule")
 
@@ -417,7 +453,29 @@ class NovaDaemon:
             if self.verbose:
                 traceback.print_exc()
 
-    async def _upload_replies(self):
+    def _nudge(self, synced: dict):
+        """Ask for one more sync now if a packet went out in a league another
+        of this daemon's clients also plays. synced is the client's
+        metrics["leagues"]."""
+        if self._nudged:
+            return
+        copies: Dict[tuple, Set[str]] = {}
+        by_key: Dict[str, League] = {}
+        for league in config_leagues(self.config):
+            if league.enabled:
+                copies.setdefault((league.game_type.upper(), league.number), set()).add(league.identity)
+                by_key[league.key] = league
+        for key, counts in synced.items():
+            league = by_key.get(key)
+            if (counts.get("uploaded") and league is not None
+                    and len(copies[(league.game_type.upper(), league.number)]) > 1):
+                self.log("INFO", f"Sent a packet in {league.game_type} {league.number}, which "
+                                 f"another client here also plays: syncing again now")
+                self._nudged = True
+                self._sync_now.set()
+                return
+
+    async def _upload_replies(self, nudged: bool = False):
         """Send what maintenance just wrote, rather than at the next sync"""
         try:
             client = self._client()
@@ -427,6 +485,8 @@ class NovaDaemon:
             self.stats["packets_uploaded"] += uploaded
             self.stats["errors"] += errors
             self.log("INFO", f"Post-maintenance upload: uploaded={uploaded}, errors={errors}")
+            if not nudged:
+                self._nudge(client.metrics.get("leagues", {}))
         except Exception as e:
             self.log("ERROR", f"Post-maintenance upload failed: {e}")
             self.stats["errors"] += 1
@@ -445,24 +505,27 @@ class NovaDaemon:
         finally:
             self._lock.release()
 
-    def _maintained(self) -> Dict[str, dict]:
+    def _leagues(self) -> Dict[str, League]:
         """The enabled leagues that run maintenance (have a game_folder), by
-        key as the runner and the client's metrics name them: BRE_015."""
+        key as the runner and the client's metrics name them: BRE_015, or
+        BRE_013@sj1 for another client's copy (#79)."""
         return {
-            f"{game_type}_{league_id}": league_config
-            for game_type, game_leagues in self.config.get("leagues", {}).items()
-            for league_id, league_config in game_leagues.items()
-            if league_config.get("enabled", True) and league_config.get("game_folder")
+            league.key: league for league in config_leagues(self.config)
+            if league.enabled and league.config.get("game_folder")
         }
+
+    def _maintained(self) -> Dict[str, dict]:
+        """As _leagues, each with its config."""
+        return {key: league.config for key, league in self._leagues().items()}
 
     def _requesting(self) -> Dict[str, dict]:
         """The maintained BRE and FE leagues that send a recon request: the
         league's own recon_request, else [daemon]'s."""
         default = self.config["daemon"].get("recon_request", True)
         return {
-            key: league_config for key, league_config in self._maintained().items()
-            if key.split("_", 1)[0].upper() in RECON_REQUEST_GAMES
-            and league_config.get("recon_request", default)
+            key: league.config for key, league in self._leagues().items()
+            if league.game_type.upper() in RECON_REQUEST_GAMES
+            and league.config.get("recon_request", default)
         }
 
     def _request_due(self, now: datetime) -> bool:
@@ -483,11 +546,13 @@ class NovaDaemon:
         try:
             daemon = self.config["daemon"]
             timeout = daemon.get("maintenance_timeout", 300)
+            leagues = self._leagues()
             for key, league_config in self._requesting().items():
-                game_type, league_id = key.split("_", 1)
+                league = leagues[key]
                 result = await self.game_runner.run_maintenance(
-                    game_type, league_id, league_config, timeout,
-                    args=daemon["recon_request_args"], what="recon request")
+                    league.game_type, league.number, league_config, timeout,
+                    args=daemon["recon_request_args"], what="recon request",
+                    identity=league.identity)
                 if not result.success:
                     self.stats["errors"] += 1
             # Also after a failure: retrying every 10 s would not help.
@@ -574,19 +639,18 @@ class NovaDaemon:
         maintenance holds the lock, so everything there was there before it.
         A league that did not run keeps what its last run left."""
         unprocessed: Dict[str, List[str]] = dict(self._unprocessed or {})
-        for game_type, leagues in self.config.get("leagues", {}).items():
-            for league_id, league_config in leagues.items():
-                league_key = f"{game_type}_{league_id}"
-                if league_key not in results or not league_config.get("inbound_dir"):
-                    continue
-                names = unprocessed_packets(league_config["inbound_dir"])
-                unprocessed[league_key] = names
-                if names:
-                    self.log(
-                        "WARNING",
-                        f"  {league_key}: {len(names)} file(s) still in inbound after "
-                        f"maintenance: {', '.join(names)}"
-                    )
+        for league in config_leagues(self.config):
+            league_key = league.key
+            if league_key not in results or not league.config.get("inbound_dir"):
+                continue
+            names = unprocessed_packets(league.config["inbound_dir"])
+            unprocessed[league_key] = names
+            if names:
+                self.log(
+                    "WARNING",
+                    f"  {league_key}: {len(names)} file(s) still in inbound after "
+                    f"maintenance: {', '.join(names)}"
+                )
         self._unprocessed = unprocessed
 
     def _setup_signal_handlers(self):
@@ -665,11 +729,10 @@ def main():
             print(f"  sync_interval: {daemon.get('sync_interval', 120)}s")
             print(f"  maintenance_interval: {daemon.get('maintenance_interval', 600)}s")
             print(f"  run_maintenance_on_download: {daemon.get('run_maintenance_on_download', True)}")
-            for game_type, leagues in config.get("leagues", {}).items():
-                for league_id, league_config in leagues.items():
-                    if "run_maintenance_on_download" in league_config:
-                        print(f"    {game_type}.{league_id}: "
-                              f"{league_config['run_maintenance_on_download']}")
+            for league in config_leagues(config):
+                if "run_maintenance_on_download" in league.config:
+                    print(f"    {league.section.split('.', 1)[1]}: "
+                          f"{league.config['run_maintenance_on_download']}")
 
             # Also run client validation
             from validator import ClientValidator

@@ -7,6 +7,20 @@ Python-only release, which is the code that had been running in production.
 
 ## [Unreleased]
 
+### Added
+
+- **Several clients in one config** (Python, #79). A local league is two copies of one
+  league on one BBS, each a member of the hub under its own client ID. `[clients.<name>]`
+  holds a client's `client_id`, `client_secret` and `bbs_name`, and `[leagues.BRE.013.sj1]`
+  is client sj1's copy of 013B. One daemon signs in as each client in turn, with a token
+  each, and runs every copy's maintenance one at a time, so a local league needs no extra
+  unit and no `maintenance_lock`. A packet one copy sends another arrives in the same sync,
+  or the daemon syncs once more straight away (a sync started that way never asks again).
+  `--test-connection` checks every client. A copy is `BRE_013@sj1` in `metrics.json` and the
+  logs. A config without `[clients]` means what it always did, and the default client may
+  now also be written as `[clients.default]` (with `bbs_name` in place of `[bbs] name`); both
+  at once is refused. The PowerShell clients don't read `[clients]` yet (#113).
+
 ### Removed
 
 - **The deploy runner's files** (`deploy/ci/install.sh`, `config.yaml`,
