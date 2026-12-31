@@ -39,8 +39,13 @@ On each board it:
 If anything fails after step 2 has started, the board puts the previous
 checkout back and restarts onto it.
 
+eqx-hl, the non-prod board (it polls the dev hub, league 902I), goes first. A
+release that fails there stops before any prod board. When eqx-hl is down, deploy
+the prod boards by naming them in common/deploy's `hosts` input.
+
 | Board | Account | Checkout | Unit |
 |---|---|---|---|
+| eqx-hl (test, dev hub) | eqx | /opt/eqx/nova-client | eqx-nova |
 | sj-vtr (SJ) | eqx | /opt/eqx/nova-client | eqx-nova |
 | bbs12-hl (DBZ) | lime | ~lime/nova-client | nova-client |
 | bbs10-hl (Eclipse) | lime | ~lime/nova-client | nova-client |
@@ -83,6 +88,8 @@ release gate and by common/deploy only; a deploy run by hand on a board skips th
    Then run `apply_host_config` on it.
 2. Tailnet: tag the board `tag:bbs`, for the Tailscale ssh rule from `tag:deploy`, and
    `tag:server`, for the tcp:22 grant from `tag:deploy` (or give it an equivalent grant).
+   eqx-hl isn't a prod board, so it isn't `tag:bbs`: the same ssh rule names its
+   `tag:eqx-dev` instead.
 3. common/deploy: add the board to `services.json`'s `nova-client` hosts, in the order
    it should go, through a PR on its fork. List only boards whose client should run:
    a board whose unit is disabled or stopped (bbs11-hl, SJ's standby) is refused
