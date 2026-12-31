@@ -179,7 +179,8 @@ def identities(config: dict, environ=os.environ) -> Dict[str, Identity]:
 
     uses_default = [lg for lg in leagues(config) if lg.identity == DEFAULT and lg.enabled]
     if default_id or default_secret or uses_default or not found:
-        if not default_id or not default_secret:
+        if (not isinstance(default_id, str) or not default_id
+                or not isinstance(default_secret, str) or not default_secret):
             where = "[clients.default]" if DEFAULT in clients else "[hub]"
             why = (f"; {', '.join('[' + lg.section + ']' for lg in uses_default)} use it"
                    if uses_default else "")

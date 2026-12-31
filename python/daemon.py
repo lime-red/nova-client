@@ -396,6 +396,12 @@ class NovaDaemon:
         self._check_league_switches(fresh)
         for section in ("clients", "leagues"):
             self.config[section] = fresh[section]
+        if self._unprocessed is not None:
+            # A copy no longer maintained can't clear what it left waiting
+            maintained = self._maintained()
+            self._unprocessed = {key: names for key, names in self._unprocessed.items()
+                                 if key in maintained}
+            client.unprocessed = self._unprocessed
         return client
 
     async def _sync_locked(self):

@@ -551,3 +551,27 @@ def test_a_list_for_a_bbs_index_is_reported_not_a_crash(tmp_path):
     validator = ClientValidator(config)
     assert not validator.validate()
     assert any("bbs_index" in str(e) for e in validator.errors)
+
+
+def test_a_removed_copy_leaves_no_waiting_packets_behind(tmp_path):
+    config = _with_games(_local_config(tmp_path, "http://127.0.0.1:9")[0], tmp_path)
+    d = daemon_module.NovaDaemon(config)
+    d._unprocessed = {"BRE_555@sj1": [], "BRE_555@sj2": ["555B0203.001"]}
+    text = Path(config).read_text()
+    Path(config).write_text(text[:text.index("[leagues.BRE.555.sj2]")])
+    client = d._client()
+    assert d._unprocessed == {"BRE_555@sj1": []}
+    assert client.unprocessed is d._unprocessed
+
+
+@pytest.mark.parametrize("line", ['client_id = ["board"]', "client_id = 7"])
+def test_a_default_client_id_that_is_not_text_is_refused(line):
+    config = _parse(f"""
+[hub]
+url = "https://hub.example"
+[clients.default]
+{line}
+client_secret = "s"
+""")
+    with pytest.raises(ValueError, match=r"\[clients.default\]"):
+        identities(config, NO_ENV)
