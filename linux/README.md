@@ -69,9 +69,11 @@ systemd-analyze verify /etc/systemd/system/nova-client.service
 
 ## Several daemons on one host (local leagues)
 
-A BBS that runs several copies of a game, each polling the hub under its own client ID, runs
-one daemon per client ID (#78). `nova-client@.service` is a template for that: the instance
-name picks both the config and the working directory.
+A BBS that runs several copies of a game, each polling the hub under its own client ID, can
+list every client ID in one config and run one daemon (`[clients]`, #79; see
+`python/README.md`, "Several clients in one config"). That is simpler, and its game runs
+never overlap. Or it runs one daemon per client ID (#78). `nova-client@.service` is a
+template for that: the instance name picks both the config and the working directory.
 
 ```bash
 sudo cp nova-client@.service /etc/systemd/system/

@@ -57,6 +57,68 @@ Credentials can also be set via environment variables:
 - `HUB_CLIENT_ID`
 - `HUB_CLIENT_SECRET`
 
+### Several clients in one config (local leagues)
+
+A local league is two or more copies of one league on one BBS, each a member of the hub
+under its own client ID. One config, and one daemon, can sign in as each of them (#79):
+
+```toml
+[hub]
+url = "https://hub.example.com"
+
+[clients.default]                 # or client_id/client_secret in [hub] and [bbs] name,
+client_id = "sj_nonprod_1"        # as above
+client_secret = "..."
+bbs_name = "SJ eqx-hl #1"
+
+[clients.sj1]
+client_id = "sj_local_1"
+client_secret = "..."
+bbs_name = "SJ Local 1"           # how the hub names this copy; left out, the default's
+
+[clients.sj2]
+client_id = "sj_local_2"
+client_secret = "..."
+bbs_name = "SJ Local 2"
+
+[leagues.IB.902]                  # no suffix: the default client
+bbs_index = 2
+# ...
+
+[leagues.BRE.013.sj1]             # a suffix naming a [clients.<name>]: that client's copy
+bbs_index = 2
+game_folder = "/opt/bbs/doors/bre_sj1"
+# ...
+
+[leagues.BRE.013.sj2]
+bbs_index = 3
+game_folder = "/opt/bbs/doors/bre_sj2"
+# ...
+```
+
+- A config with no `[clients]` is what it has always been, and stays valid: the
+  credentials in `[hub]`, the name in `[bbs]`, every league the default client's.
+- The default client is set in one place only: `[clients.default]` or `[hub]`/`[bbs]`.
+  Both is an error. `HUB_CLIENT_ID` and `HUB_CLIENT_SECRET` override the default client
+  only.
+- A sub-table of a league is a client's copy only if it names a `[clients.<name>]`; any
+  other is refused, so a typo can't become a league of the default client. No league
+  setting is itself a table.
+- Each sync signs in as each client in turn, with a token each, and syncs that client's
+  leagues. A packet one copy sends to another arrives in the same sync when the receiving
+  client comes later; if it came earlier, the daemon syncs once more straight away. A sync
+  started that way never asks for another, so two copies answering each other can't keep it
+  syncing.
+- Maintenance runs every client's leagues one at a time, as one daemon's always have.
+  `maintenance_lock` is only needed between separate daemons.
+- In `metrics.json` and the logs a copy is `BRE_013@sj1` (with `"client": "sj1"`); the
+  default client's leagues keep their names (`BRE_013`). Game run logs are named
+  `BRE_013@sj1_<time>.log`.
+- `client.py --test-connection` checks every client against the hub, each with its own
+  BBS name.
+
+The PowerShell clients don't read `[clients]` yet (#113).
+
 ### Sync Settings
 
 ```toml

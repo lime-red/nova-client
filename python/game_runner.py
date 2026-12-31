@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Callable, Dict, Optional, Set
 
 from client import GAME_LETTERS
+from identities import DEFAULT, leagues as config_leagues
 
 try:
     import fcntl
@@ -151,7 +152,8 @@ PRUNE_FAILURES_NAMED = 2
 # so a league dropped from the config still ages out, and nothing a sysop is
 # likely to name a file can match. The game is as the config spells it.
 RUN_LOG_NAME = re.compile(
-    rf"(?:{'|'.join(GAME_LETTERS)})_\d{{1,3}}_\d{{8}}_\d{{6}}\.log", re.IGNORECASE)
+    rf"(?:{'|'.join(GAME_LETTERS)})_\d{{1,3}}(?:@[A-Za-z0-9_-]{{1,32}})?_\d{{8}}_\d{{6}}\.log",
+    re.IGNORECASE)
 
 
 def is_native(game_type: str, league_config: dict) -> bool:
@@ -279,6 +281,7 @@ class GameRunner:
         timeout: float = 300.0,
         args: Optional[str] = None,
         what: str = "maintenance",
+        identity: str = DEFAULT,
     ) -> GameRunResult:
         """
         Run maintenance command for a league.
@@ -291,10 +294,14 @@ class GameRunner:
             args: run the game with these instead of maintenance_args, under
                 the same locks (the daemon's recon request: "REQUEST")
             what: what the run is called in the log
+            identity: the client whose copy of the league this is (#79); it
+                goes into the run's log name, so two copies' logs differ
 
         Returns:
             GameRunResult with success status and output
         """
+        as_whom = "" if identity == DEFAULT else f" as {identity}"
+        log_stem = f"{game_type}_{league_id}" + ("" if identity == DEFAULT else f"@{identity}")
         if args is not None:
             league_config = {**league_config, "maintenance_args": args}
         game_folder = league_config.get("game_folder")
@@ -352,12 +359,12 @@ class GameRunner:
                 self._decrement_queue(game_folder)
                 self.log("INFO", f"Starting queued {game_type} {league_id} {what}")
             else:
-                self.log("INFO", f"Starting {game_type} {league_id} {what}: {full_command}")
+                self.log("INFO", f"Starting {game_type} {league_id}{as_whom} {what}: {full_command}")
 
             try:
                 async with host_maintenance_lock(
                     self.config.get("daemon", {}).get("maintenance_lock"), self.log,
-                    f"{game_type} {league_id}",
+                    f"{game_type} {league_id}{as_whom}",
                 ), game_folder_lock(game_folder_path, self.log):
                     if self.is_windows:
                         result = await self._run_windows(
@@ -366,11 +373,11 @@ class GameRunner:
                     elif is_native(game_type, league_config):
                         result = await self._run_native(
                             game_type, league_id, game_folder_path, game_command,
-                            maintenance_args, timeout,
+                            maintenance_args, timeout, log_stem=log_stem,
                         )
                     else:
                         result = await self._run_linux_dosemu(
-                            game_type, league_id, league_config, timeout
+                            game_type, league_id, league_config, timeout, log_stem=log_stem
                         )
 
                 duration = (datetime.now() - start_time).total_seconds()
@@ -534,7 +541,8 @@ class GameRunner:
         game_folder: Path,
         game_command: str,
         args: str,
-        timeout: float
+        timeout: float,
+        log_stem: Optional[str] = None,
     ) -> GameRunResult:
         """Run a native game (Immortal Barons) directly, from its folder.
 
@@ -546,7 +554,7 @@ class GameRunner:
         log_dir = Path(daemon_config.get("log_dir", "./logs")).resolve()
         log_dir.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        log_file = log_dir / f"{game_type}_{league_id}_{timestamp}.log"
+        log_file = log_dir / f"{log_stem or f'{game_type}_{league_id}'}_{timestamp}.log"
 
         argv = [game_command, *shlex.split(args)]
         if self.verbose:
@@ -600,7 +608,8 @@ class GameRunner:
         game_type: str,
         league_id: str,
         league_config: dict,
-        timeout: float
+        timeout: float,
+        log_stem: Optional[str] = None,
     ) -> GameRunResult:
         """
         Run game on Linux via dosemu.
@@ -644,7 +653,7 @@ class GameRunner:
         log_dir = Path(daemon_config.get("log_dir", "./logs")).resolve()
         log_dir.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        log_file = log_dir / f"{game_type}_{league_id}_{timestamp}.log"
+        log_file = log_dir / f"{log_stem or f'{game_type}_{league_id}'}_{timestamp}.log"
 
         try:
             # Run dosemu with the batch file
@@ -901,24 +910,23 @@ $_quiet = (1)
             Dict mapping league keys (e.g., "BRE_555") to their results
         """
         results = {}
-        leagues = self.config.get("leagues", {})
+        # Every identity's leagues (#79), one after another: one daemon's runs
+        # never overlap, however many clients it signs in as.
+        for league in config_leagues(self.config):
+            if not league.enabled:
+                continue
+            if only is not None and league.key not in only:
+                continue
 
-        for game_type, game_leagues in leagues.items():
-            for league_id, league_config in game_leagues.items():
-                if not league_config.get("enabled", True):
-                    continue
-                league_key = f"{game_type}_{league_id}"
-                if only is not None and league_key not in only:
-                    continue
+            # Skip if no game_folder configured
+            if not league.config.get("game_folder"):
+                self.log("DEBUG", f"Skipping {league.section} - no game_folder configured")
+                continue
 
-                # Skip if no game_folder configured
-                if not league_config.get("game_folder"):
-                    self.log("DEBUG", f"Skipping {game_type}.{league_id} - no game_folder configured")
-                    continue
-
-                result = await self.run_maintenance(
-                    game_type, league_id, league_config, timeout_per_league
-                )
-                results[league_key] = result
+            result = await self.run_maintenance(
+                league.game_type, league.number, league.config, timeout_per_league,
+                identity=league.identity,
+            )
+            results[league.key] = result
 
         return results

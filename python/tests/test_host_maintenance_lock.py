@@ -37,7 +37,7 @@ def test_runs_in_two_daemons_take_turns(tmp_path, monkeypatch):
     events = []
 
     def fake(tag):
-        async def run(game_type, league_id, league_config, timeout):
+        async def run(game_type, league_id, league_config, timeout, log_stem=None):
             events.append(f"{tag} start")
             await asyncio.sleep(0.1)
             events.append(f"{tag} end")
@@ -72,7 +72,7 @@ def test_a_run_waits_for_another_process_and_says_so(tmp_path, monkeypatch):
     runner, league = _runner(tmp_path, monkeypatch, lock, log=log)
     started = []
 
-    async def fake(game_type, league_id, league_config, timeout):
+    async def fake(game_type, league_id, league_config, timeout, log_stem=None):
         started.append(True)
         return GameRunResult(success=True, game_type=game_type, league_id=league_id, command="")
 
@@ -93,7 +93,7 @@ def test_a_run_waits_for_another_process_and_says_so(tmp_path, monkeypatch):
 def test_unset_takes_nothing(tmp_path, monkeypatch):
     runner, league = _runner(tmp_path, monkeypatch, None)
 
-    async def fake(game_type, league_id, league_config, timeout):
+    async def fake(game_type, league_id, league_config, timeout, log_stem=None):
         return GameRunResult(success=True, game_type=game_type, league_id=league_id, command="")
 
     monkeypatch.setattr(runner, "_run_linux_dosemu", fake)
@@ -106,7 +106,7 @@ def test_a_lock_that_cannot_be_opened_stops_the_run(tmp_path, monkeypatch):
     runner, league = _runner(tmp_path, monkeypatch, tmp_path / "no-such-dir" / "x.lock")
     ran = []
 
-    async def fake(*a):
+    async def fake(*a, **kw):
         ran.append(True)
         return GameRunResult(success=True, game_type="BRE", league_id="015", command="")
 

@@ -17,6 +17,7 @@ import aiohttp
 import toml
 
 from _version import USER_AGENT, __version__
+from identities import DEFAULT, League, identities as config_identities, leagues as config_leagues
 from instance_lock import InstanceLock
 
 # Load environment variables
@@ -122,9 +123,14 @@ class NovaHubClient:
         self.verbose = verbose
         self.config_path = config_path
         self.config = self.load_config(config_path)
+        # Who this config signs in as (#79): the default identity, and any
+        # [clients.<name>]. Every sync goes through them in turn.
+        self.identities = config_identities(self.config)
+        self.identity = next(iter(self.identities))
         # The daemon passes the same dict every cycle, so one token lasts
-        # until it expires or the hub refuses it.
-        self.token_cache = token_cache if token_cache is not None else {}
+        # until it expires or the hub refuses it. One entry per identity.
+        self._token_caches = token_cache if token_cache is not None else {}
+        self._league_key: Optional[str] = None
         # What the daemon's last maintenance left in each league's inbound,
         # for metrics.json. None from a one-shot run, which has no maintenance
         # to judge by, so the keys are left out rather than written as 0.
@@ -153,15 +159,15 @@ class NovaHubClient:
         # A trailing slash would make every path //service/..., which the hub 404s
         hub["url"] = hub["url"].rstrip("/")
 
-        # Override with environment variables. An empty one, as an unset
-        # entry in an EnvironmentFile leaves, does not count.
-        hub["client_id"] = os.getenv("HUB_CLIENT_ID") or hub.get("client_id", "")
-        hub["client_secret"] = os.getenv("HUB_CLIENT_SECRET") or hub.get("client_secret", "")
-
-        if not hub["client_id"] or not hub["client_secret"]:
-            raise ValueError(
-                "Client ID and Secret must be set in config or environment"
-            )
+        # The identities (#79). HUB_CLIENT_ID and HUB_CLIENT_SECRET override
+        # the default's; an empty one, as an unset entry in an EnvironmentFile
+        # leaves, does not count. Raises on a missing or doubled credential.
+        found = config_identities(config)
+        if DEFAULT in found and DEFAULT not in config.get("clients", {}):
+            # Where a config without [clients.default] always had them, with
+            # the environment applied
+            hub["client_id"] = found[DEFAULT].client_id
+            hub["client_secret"] = found[DEFAULT].client_secret
 
         sent_action = config.get("sync", {}).get("sent_action", "delete")
         if sent_action not in SENT_ACTIONS:
@@ -176,24 +182,24 @@ class NovaHubClient:
             )
 
         # Validate that each enabled league has bbs_index configured (as integer, 1-255)
-        for game_type, leagues in config.get("leagues", {}).items():
-            for league_number, league_config in leagues.items():
-                if league_config.get("enabled", True):
-                    hub_league_id(game_type, league_number)
-                    bbs_index = league_config.get("bbs_index")
-                    if bbs_index is None:
-                        raise ValueError(
-                            f"League {game_type}.{league_number} is enabled but missing 'bbs_index' configuration"
-                        )
-                    # bool is an int to Python: bbs_index = true would be BBS 1
-                    if isinstance(bbs_index, bool) or not isinstance(bbs_index, int):
-                        raise ValueError(
-                            f"League {game_type}.{league_number} bbs_index must be an integer, got {type(bbs_index).__name__}"
-                        )
-                    if not (1 <= bbs_index <= 255):
-                        raise ValueError(
-                            f"League {game_type}.{league_number} bbs_index must be between 1 and 255, got {bbs_index}"
-                        )
+        for league in config_leagues(config):
+            if league.enabled:
+                where = league.section.split(".", 1)[1]  # BRE.555, BRE.013.sj1
+                hub_league_id(league.game_type, league.number)
+                bbs_index = league.config.get("bbs_index")
+                if bbs_index is None:
+                    raise ValueError(
+                        f"League {where} is enabled but missing 'bbs_index' configuration"
+                    )
+                # bool is an int to Python: bbs_index = true would be BBS 1
+                if isinstance(bbs_index, bool) or not isinstance(bbs_index, int):
+                    raise ValueError(
+                        f"League {where} bbs_index must be an integer, got {type(bbs_index).__name__}"
+                    )
+                if not (1 <= bbs_index <= 255):
+                    raise ValueError(
+                        f"League {where} bbs_index must be between 1 and 255, got {bbs_index}"
+                    )
 
         return config
 
@@ -290,7 +296,8 @@ class NovaHubClient:
     async def _run(self, upload_only: bool = False):
         self.upload_only = upload_only
         self.log("INFO", f"Nova Hub Client {__version__} starting")
-        self.log("INFO", f"BBS: {self.config['bbs']['name']}")
+        self.log("INFO", "BBS: " + ", ".join(
+            identity.bbs_name or "(no name)" for identity in self.identities.values()))
         self.log("INFO", f"Hub: {self.config['hub']['url']}")
 
         # Identify the implementation in the hub's access logs, and set an
@@ -303,40 +310,67 @@ class NovaHubClient:
         ) as session:
             self.session = session
 
-            if not self._cached_token():
-                token = await self.get_token()
-                if not token:
+            enabled = [lg for lg in config_leagues(self.config) if lg.enabled]
+            if not enabled:
+                # Still sign in, so a BBS with no league yet learns whether
+                # its credentials work.
+                self.use_identity(next(iter(self.identities)))
+                if not self._cached_token() and not await self.get_token():
                     self.log("ERROR", "Failed to obtain OAuth token")
                     return self.finalize()
-
-            if not any(
-                league_config.get("enabled", True)
-                for leagues in self.config["leagues"].values()
-                for league_config in leagues.values()
-            ):
                 self.log("INFO", "No leagues configured; nothing to sync")
                 return self.finalize()
 
-            # Process each league
-            for game_type, leagues in self.config["leagues"].items():
-                for league_number, league_config in leagues.items():
-                    if not league_config.get("enabled", True):
+            # One identity after another (#79): a packet one of them sends to
+            # another, in a local league, is fetched by that one in this pass
+            # if it comes later.
+            for name in self.identities:
+                mine = [lg for lg in enabled if lg.identity == name]
+                if not mine:
+                    continue
+                self.use_identity(name)
+                if len(self.identities) > 1:
+                    self.log("INFO", f"As {name} ({self.identities[name].client_id})")
+                if not self._cached_token():
+                    token = await self.get_token()
+                    if not token:
+                        self.log("ERROR", "Failed to obtain OAuth token"
+                                 + (f" for {name}" if len(self.identities) > 1 else ""))
                         continue
-
-                    await self.sync_league(game_type, league_number, league_config)
+                for league in mine:
+                    await self.sync_league(
+                        league.game_type, league.number, league.config, league=league
+                    )
 
         return self.finalize()
 
+    def use_identity(self, name: str):
+        """Sign in, and keep a token, as this identity from here on."""
+        self.identity = name
+
+    @property
+    def token_cache(self) -> dict:
+        """The current identity's token, kept across the daemon's syncs."""
+        return self._token_caches.setdefault(self.identity, {})
+
+    @property
+    def credentials(self):
+        return self.identities[self.identity]
+
     async def sync_league(
-        self, game_type: str, league_number: str, league_config: dict
+        self, game_type: str, league_number: str, league_config: dict,
+        league: Optional[League] = None,
     ):
-        """Sync one league"""
-        league_key = f"{game_type}_{league_number}"
-        self.log("INFO", f"Syncing {game_type} League {league_number}")
+        """Sync one league, as the current identity"""
+        if league is None:
+            league = League(self.identity, game_type, league_number, league_config)
+        league_key = self._league_key = league.key
+        self.log("INFO", f"Syncing {league.label()}")
 
         self.metrics["leagues"][league_key] = {
             "game_type": game_type,
             "league_number": league_number,
+            **({"client": league.identity} if league.identity != DEFAULT else {}),
             "uploaded": 0,
             "downloaded": 0,
             "errors": 0,
@@ -481,12 +515,12 @@ class NovaHubClient:
                         f"Uploaded {packet_file.name}, but could not remove it from outbound: {e}",
                         league_number,
                     )
-                    self.metrics["leagues"][f"{game_type}_{league_number}"]["errors"] += 1
+                    self._count_error(game_type, league_number)
             else:
                 self.log(
                     "ERROR", f"Failed to upload: {packet_file.name}", league_number
                 )
-                self.metrics["leagues"][f"{game_type}_{league_number}"]["errors"] += 1
+                self._count_error(game_type, league_number)
 
         if uploaded and game_type.upper() in NAMES_NEVER_REPEAT:
             self.prune_archive(league_number)
@@ -504,6 +538,12 @@ class NovaHubClient:
     @property
     def token(self) -> Optional[str]:
         return self.token_cache.get("access_token")
+
+    def _count_error(self, game_type: str, league_number: str):
+        """One more error for the league being synced."""
+        key = self._league_key or f"{game_type}_{league_number}"
+        counts = self.metrics["leagues"].setdefault(key, {"errors": 0})
+        counts["errors"] = counts.get("errors", 0) + 1
 
     async def _request(
         self,
@@ -658,7 +698,7 @@ class NovaHubClient:
                 filename = self.sanitize_filename(raw_filename)
             except ValueError as e:
                 self.log("ERROR", f"Invalid filename from server: {e}", league_number)
-                self.metrics["leagues"][f"{game_type}_{league_number}"]["errors"] += 1
+                self._count_error(game_type, league_number)
                 continue
 
             dest_file = self.download_destination(game_type, filename, inbound_dir, league_config)
@@ -669,7 +709,7 @@ class NovaHubClient:
                     f"{NODES_FILES[game_type.upper()]} belongs there",
                     league_number,
                 )
-                self.metrics["leagues"][f"{game_type}_{league_number}"]["errors"] += 1
+                self._count_error(game_type, league_number)
                 continue
             success = await self.download_packet(
                 game_type, league_number, filename, inbound_dir, dest_file=dest_file
@@ -678,7 +718,7 @@ class NovaHubClient:
                 downloaded += 1
             else:
                 self.log("ERROR", f"Failed to download: {filename}", league_number)
-                self.metrics["leagues"][f"{game_type}_{league_number}"]["errors"] += 1
+                self._count_error(game_type, league_number)
 
         return downloaded
 
@@ -893,8 +933,8 @@ class NovaHubClient:
 
         data = {
             "grant_type": "client_credentials",
-            "client_id": self.config["hub"]["client_id"],
-            "client_secret": self.config["hub"]["client_secret"],
+            "client_id": self.credentials.client_id,
+            "client_secret": self.credentials.client_secret,
         }
 
         try:
@@ -926,29 +966,42 @@ class NovaHubClient:
             self.log("ERROR", f"Token request exception: {e}")
             return None
 
-    def configured_leagues(self) -> Dict[str, dict]:
-        """Every league in the config, enabled or not, keyed by hub league id ("015B")."""
+    def configured_leagues(self, identity: Optional[str] = None) -> Dict[str, dict]:
+        """The leagues of one identity (the current one by default), enabled or
+        not, keyed by hub league id ("015B")."""
+        identity = identity or self.identity
         result = {}
-        for game_type, leagues in self.config["leagues"].items():
-            letter = GAME_LETTERS.get(game_type.upper())
-            if letter is None:
+        for league in config_leagues(self.config):
+            letter = GAME_LETTERS.get(league.game_type.upper())
+            if letter is None or league.identity != identity:
                 continue
-            for league_number, league_config in leagues.items():
-                result[f"{league_number}{letter}"] = {
-                    "section": f"leagues.{game_type}.{league_number}",
-                    "enabled": league_config.get("enabled", True),
-                    "bbs_index": league_config.get("bbs_index"),
-                }
+            result[f"{league.number}{letter}"] = {
+                "section": league.section,
+                "enabled": league.enabled,
+                "bbs_index": league.config.get("bbs_index"),
+            }
         return result
 
     async def check_connection(self) -> int:
-        """Sign in to the hub, then compare this config's leagues with the hub's.
+        """Sign in to the hub as each identity, and compare its leagues with
+        the hub's.
 
-        Syncs nothing. Returns 0 when the credentials work and nothing in the
-        config would make the hub refuse a packet.
+        Syncs nothing. Returns 0 when every identity's credentials work and
+        nothing in the config would make the hub refuse a packet.
         """
+        worst = 0
+        for n, name in enumerate(self.identities):
+            if n:
+                print()
+                print("-" * 60)
+            self.use_identity(name)
+            worst = max(worst, await self._check_identity())
+        return worst
+
+    async def _check_identity(self) -> int:
         hub = self.config["hub"]["url"].rstrip("/")
-        print(f"Testing the connection to {hub} as {self.config['hub']['client_id']}")
+        print(f"Testing the connection to {hub} as {self.credentials.client_id}"
+              + (f" ([clients.{self.identity}])" if len(self.identities) > 1 else ""))
         print()
 
         timeout = aiohttp.ClientTimeout(total=30)
@@ -957,8 +1010,8 @@ class NovaHubClient:
         ) as session:
             data = {
                 "grant_type": "client_credentials",
-                "client_id": self.config["hub"]["client_id"],
-                "client_secret": self.config["hub"]["client_secret"],
+                "client_id": self.credentials.client_id,
+                "client_secret": self.credentials.client_secret,
             }
             try:
                 async with session.post(f"{hub}/service/api/v1/auth/token", data=data) as resp:
@@ -1000,10 +1053,16 @@ class NovaHubClient:
         problems = 0
         print(f"The hub knows this BBS as {account['bbs_name']} ({account['client_id']})")
 
-        configured_name = self.config.get("bbs", {}).get("name", "")
+        # A local league's copy is a BBS of its own to the hub (#79): its
+        # client table names it (bbs_name), else the default's name is used.
+        own = self.config.get("clients", {}).get(self.identity, {}).get("bbs_name")
+        setting = f"clients.{self.identity}.bbs_name" if own else (
+            "clients.default.bbs_name"
+            if self.config.get("clients", {}).get("default", {}).get("bbs_name") else "bbs.name")
+        configured_name = self.credentials.bbs_name
         if configured_name.strip().lower() != account["bbs_name"].strip().lower():
             print()
-            print(f"WARNING  bbs.name is '{configured_name}', but the hub has '{account['bbs_name']}'.")
+            print(f"WARNING  {setting} is '{configured_name}', but the hub has '{account['bbs_name']}'.")
             print("         The nodelists the hub sends use its name; the games expect the two to match.")
 
         print()
