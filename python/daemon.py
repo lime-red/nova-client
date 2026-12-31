@@ -165,15 +165,19 @@ class NovaDaemon:
         if not isinstance(args, str) or not args.strip():
             raise ValueError(f"daemon.recon_request_args must be a command line, got {args!r}")
 
+        NovaDaemon._check_league_switches(config)
+        return config
+
+    @staticmethod
+    def _check_league_switches(config: dict):
+        """The daemon's true/false settings, in [daemon] and in each league."""
         for setting in ("run_maintenance_on_download", "recon_request"):
-            for key, value in [("daemon", daemon.get(setting))] + [
+            for key, value in [("daemon", config["daemon"].get(setting))] + [
                 (league.section, league.config.get(setting))
                 for league in config_leagues(config)
             ]:
                 if value is not None and not isinstance(value, bool):
                     raise ValueError(f"{key}.{setting} must be true or false, got {value!r}")
-
-        return config
 
     def _bbs_names(self) -> str:
         """Every client's BBS name, for the startup log."""
@@ -382,8 +386,17 @@ class NovaDaemon:
 
     def _client(self) -> NovaHubClient:
         # A new client each cycle, so edits to the config take effect
-        return NovaHubClient(self.config_path, verbose=self.verbose,
-                             token_cache=self._token_cache, unprocessed=self._unprocessed)
+        client = NovaHubClient(self.config_path, verbose=self.verbose,
+                               token_cache=self._token_cache, unprocessed=self._unprocessed)
+        # Maintenance and the nudge follow the same edits (#79): a client or
+        # copy added or removed since the daemon started. The game runner
+        # holds this same dict. Checked first, so a bad edit changes nothing.
+        fresh = {**self.config, "clients": client.config.get("clients", {}),
+                 "leagues": client.config.get("leagues", {})}
+        self._check_league_switches(fresh)
+        for section in ("clients", "leagues"):
+            self.config[section] = fresh[section]
+        return client
 
     async def _sync_locked(self):
         self.log("INFO", "=" * 50)
@@ -444,12 +457,12 @@ class NovaDaemon:
         by_key: Dict[str, League] = {}
         for league in config_leagues(self.config):
             if league.enabled:
-                copies.setdefault((league.game_type, league.number), set()).add(league.identity)
+                copies.setdefault((league.game_type.upper(), league.number), set()).add(league.identity)
                 by_key[league.key] = league
         for key, counts in synced.items():
             league = by_key.get(key)
             if (counts.get("uploaded") and league is not None
-                    and len(copies[(league.game_type, league.number)]) > 1):
+                    and len(copies[(league.game_type.upper(), league.number)]) > 1):
                 self.log("INFO", f"Sent a packet in {league.game_type} {league.number}, which "
                                  f"another client here also plays: syncing again now")
                 self._nudged = True

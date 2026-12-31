@@ -211,7 +211,9 @@ class NovaHubClient:
 
         if level == "ERROR":
             self.metrics["errors"].append(
-                {"time": timestamp, "message": message, "league": league}
+                {"time": timestamp, "message": message, "league": league,
+                 **({"client": self.identity}
+                    if getattr(self, "identity", DEFAULT) != DEFAULT else {})}
             )
             if not self.verbose:
                 print("  (use --verbose to see more details)")
@@ -312,13 +314,15 @@ class NovaHubClient:
 
             enabled = [lg for lg in config_leagues(self.config) if lg.enabled]
             if not enabled:
-                # Still sign in, so a BBS with no league yet learns whether
-                # its credentials work.
-                self.use_identity(next(iter(self.identities)))
-                if not self._cached_token() and not await self.get_token():
-                    self.log("ERROR", "Failed to obtain OAuth token")
-                    return self.finalize()
-                self.log("INFO", "No leagues configured; nothing to sync")
+                # Still sign in, as every client, so a BBS with no league yet
+                # learns whether its credentials work.
+                for name in self.identities:
+                    self.use_identity(name)
+                    if not self._cached_token() and not await self.get_token():
+                        self.log("ERROR", "Failed to obtain OAuth token"
+                                 + (f" for {name}" if len(self.identities) > 1 else ""))
+                if not self.metrics["errors"]:
+                    self.log("INFO", "No leagues configured; nothing to sync")
                 return self.finalize()
 
             # One identity after another (#79): a packet one of them sends to
@@ -338,9 +342,15 @@ class NovaHubClient:
                                  + (f" for {name}" if len(self.identities) > 1 else ""))
                         continue
                 for league in mine:
-                    await self.sync_league(
-                        league.game_type, league.number, league.config, league=league
-                    )
+                    try:
+                        await self.sync_league(
+                            league.game_type, league.number, league.config, league=league
+                        )
+                    except OSError as e:
+                        # A folder this one can't read must not stop the
+                        # other copies syncing (#79).
+                        self.log("ERROR", f"[{league.section}]: {e}", league.number)
+                        self._count_error(league.game_type, league.number)
 
         return self.finalize()
 
@@ -350,8 +360,16 @@ class NovaHubClient:
 
     @property
     def token_cache(self) -> dict:
-        """The current identity's token, kept across the daemon's syncs."""
-        return self._token_caches.setdefault(self.identity, {})
+        """The current identity's token, kept across the daemon's syncs. It
+        belongs to the hub and account it was issued for: if the config now
+        gives this client another client_id, or the hub another url, it is
+        dropped rather than sent there or used as the wrong account."""
+        cache = self._token_caches.setdefault(self.identity, {})
+        owner = (self.config["hub"]["url"], self.credentials.client_id)
+        if cache.get("owner") != owner:
+            cache.clear()
+            cache["owner"] = owner
+        return cache
 
     @property
     def credentials(self):
@@ -733,18 +751,23 @@ class NovaHubClient:
             status, body = await self._request("GET", path, league_number)
         except ResponseTooLarge as e:
             self.log("ERROR", f"Packet list too large ({e})", league_number)
+            self._count_error(game_type, league_number)
             return []
         if status == 200:
             try:
                 data = json.loads(body)
             except ValueError:
                 self.log("ERROR", "List packets: the hub's reply is not JSON", league_number)
+                self._count_error(game_type, league_number)
                 return []
             self.log_api_response(json.dumps(data), "list packets")
             return data.get("packets", [])
         if status is not None:
             self.log("ERROR", f"List packets failed ({status})", league_number)
             self.log_api_response(body.decode(errors="replace"), "list packets error")
+        # Counted against this copy, so metrics.json says which client's
+        # listing failed (#79)
+        self._count_error(game_type, league_number)
         return []
 
     @staticmethod
@@ -946,8 +969,11 @@ class NovaHubClient:
                     if self.verbose:
                         masked = {**token_data, "access_token": "***masked***"}
                         self.log_api_response(json.dumps(masked), "token")
-                    self.token_cache.clear()
-                    self.token_cache["access_token"] = token_data["access_token"]
+                    cache = self.token_cache
+                    owner = cache["owner"]
+                    cache.clear()
+                    cache["owner"] = owner
+                    cache["access_token"] = token_data["access_token"]
                     # Older hubs do not say; the token is then kept
                     # until the hub refuses it.
                     expires_in = token_data.get("expires_in")

@@ -167,7 +167,8 @@ class ClientValidator:
         seen: Dict[Tuple[str, str, Any], str] = {}
         for league in self._leagues():
             index = league.config.get("bbs_index")
-            if not league.enabled or index is None:
+            # An index that isn't a whole number 1-255 is reported elsewhere
+            if not league.enabled or type(index) is not int or not 1 <= index <= 255:
                 continue
             key = (league.game_type.upper(), league.number, index)
             if key in seen:
