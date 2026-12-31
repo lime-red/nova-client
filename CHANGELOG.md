@@ -7,6 +7,13 @@ Python-only release, which is the code that had been running in production.
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-12-31
+
+One config and one daemon can now run every copy of a local league: `[clients.<name>]`
+gives each copy its own client ID, and `[leagues.BRE.013.sj1]` is that client's copy.
+Existing configs need no change and mean what they did. Python only for now (#113).
+Works against any hub 0.9.0 did; the vendored spec is unchanged.
+
 ### Added
 
 - **Several clients in one config** (Python, #79). A local league is two copies of one
