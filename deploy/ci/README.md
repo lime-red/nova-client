@@ -29,18 +29,24 @@ On each board it:
 1. checks the tag again: `X.Y.Z`, on origin/main, `VERSION` agrees. It also refuses a
    checkout with local changes, or a unit that runs another venv or config;
 2. checks the tag out, and installs `python/requirements.txt` into `.venv` if it
-   changed (uv where the owner has it, pip otherwise);
+   changed (uv where the owner has it, pip otherwise, adding pip with ensurepip
+   to a venv that uv made);
 3. waits for the client to be idle by taking its own locks: `<config>.lock`, held
    for each sync, and `NOVARUN.LCK` in each game folder, held for each game run.
-   Then it restarts the unit. No sync or game run is cut off. After 20 minutes it
-   gives up rather than force it;
+   Then it restarts the unit. No sync or game run is cut off. After 20 minutes on a
+   prod board, 5 on eqx-hl, it gives up rather than force it;
 4. checks that the unit is still up, and has not restarted, 30 seconds later.
 
 If anything fails after step 2 has started, the board puts the previous
 checkout back and restarts onto it.
 
+eqx-hl, the non-prod board (it polls the dev hub, league 902I), goes first. A
+release that fails there stops before any prod board. When eqx-hl is down, deploy
+the prod boards by naming them in common/deploy's `hosts` input.
+
 | Board | Account | Checkout | Unit |
 |---|---|---|---|
+| eqx-hl (test, dev hub) | eqx | /opt/eqx/nova-client | eqx-nova |
 | sj-vtr (SJ) | eqx | /opt/eqx/nova-client | eqx-nova |
 | bbs12-hl (DBZ) | lime | ~lime/nova-client | nova-client |
 | bbs10-hl (Eclipse) | lime | ~lime/nova-client | nova-client |
@@ -64,7 +70,7 @@ checkout back and restarts onto it.
   (lime/ansible role `deploy_runner`). It decides which boards, which account and
   which command from `services.json`, never from an input.
 - **Tailnet:** gitea-deploy-hl carries `tag:deploy`. The policy lets that tag ssh to
-  the boards (`tag:bbs`) as `nova-deploy`. No key is minted.
+  the prod boards (`tag:bbs`) and eqx-hl (`tag:eqx-dev`) as `nova-deploy`. No key is minted.
 - **Board:** `nova-deploy` may run one root-owned script as the client's owner.
   The owner may run `systemctl restart <unit>` as root.
 
@@ -83,6 +89,8 @@ release gate and by common/deploy only; a deploy run by hand on a board skips th
    Then run `apply_host_config` on it.
 2. Tailnet: tag the board `tag:bbs`, for the Tailscale ssh rule from `tag:deploy`, and
    `tag:server`, for the tcp:22 grant from `tag:deploy` (or give it an equivalent grant).
+   eqx-hl isn't a prod board, so it isn't `tag:bbs`: the same ssh rule names its
+   `tag:eqx-dev` instead.
 3. common/deploy: add the board to `services.json`'s `nova-client` hosts, in the order
    it should go, through a PR on its fork. List only boards whose client should run:
    a board whose unit is disabled or stopped (bbs11-hl, SJ's standby) is refused
