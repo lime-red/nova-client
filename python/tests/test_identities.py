@@ -382,10 +382,11 @@ async def test_the_nudge_waits_for_the_hub_then_syncs_that_league(tmp_path, monk
     d._nudge({"BRE_555@sj1": {"uploaded": 1}})
     assert not d._sync_now.is_set()  # not before the hub has had its moment
     await d._pollers[L555]
-    assert asked == [["BRE_555@sj2"], ["BRE_555@sj2"]]  # stopped at the packet
+    both = ["BRE_555@sj1", "BRE_555@sj2"]  # the sender's copy too: the hub answers it
+    assert asked == [both, both]           # stopped at the packet
     assert d._sync_now.is_set()
     assert d._take_asked() == {"BRE_555@sj1", "BRE_555@sj2"}  # that league, no other
-    assert L555 in d._nudge_started
+    assert d._nudge_started == {L555: 1}
     assert L555 not in d._pollers
     assert any("The hub has a packet for BRE_555@sj2" in msg for _, msg in d.logged)
 
@@ -397,7 +398,7 @@ async def test_the_nudge_gives_up_after_its_last_poll(tmp_path, monkeypatch):
     asked = _hub_answers(monkeypatch)
     d._nudge({"BRE_555@sj2": {"uploaded": 1}})
     await d._pollers[L555]
-    assert asked == [["BRE_555@sj1"], ["BRE_555@sj1"]]
+    assert asked == [["BRE_555@sj1", "BRE_555@sj2"]] * 2
     assert not d._sync_now.is_set()
     assert any("the next sync fetches it" in msg for _, msg in d.logged)
 
@@ -414,15 +415,15 @@ async def test_each_league_polls_on_its_own(tmp_path, monkeypatch):
     async def waiting(self, copies):
         keys = sorted(league.key for league in copies)
         asked.append(keys)
-        return ["BRE_555@sj2"] if keys == ["BRE_555@sj2"] else []
+        return ["BRE_555@sj2"] if "BRE_555@sj2" in keys else []
 
     monkeypatch.setattr(daemon_module.NovaHubClient, "waiting", waiting)
     d._nudge({"BRE_555@sj1": {"uploaded": 1}, "BRE_666@sj2": {"uploaded": 1}})
     assert set(d._pollers) == {L555, ("BRE", "666")}
     await asyncio.gather(*d._pollers.values())
     assert d._take_asked() == {"BRE_555@sj1", "BRE_555@sj2"}
-    assert asked.count(["BRE_666@sj1"]) == 2   # 666B went on to its last poll
-    assert asked.count(["BRE_555@sj2"]) == 1   # 555B stopped at its packet
+    assert asked.count(["BRE_666@sj1", "BRE_666@sj2"]) == 2   # 666B went on to its last poll
+    assert asked.count(["BRE_555@sj1", "BRE_555@sj2"]) == 1   # 555B stopped at its packet
 
 
 @pytest.mark.asyncio
@@ -521,9 +522,9 @@ async def test_a_league_sync_takes_only_its_own_nudge_marker(tmp_path, monkeypat
             return 0
 
     monkeypatch.setattr(d, "_client", lambda: Quiet())
-    d._nudge_started = {L555, ("BRE", "666")}
+    d._nudge_started = {L555: 1, ("BRE", "666"): 2}
     await d._run_sync({"BRE_555@sj1", "BRE_555@sj2"})
-    assert d._nudge_started == {("BRE", "666")}
+    assert d._nudge_started == {("BRE", "666"): 2}
 
 
 @pytest.mark.asyncio
@@ -550,8 +551,8 @@ async def test_with_the_watch_the_reply_upload_leaves_a_fresh_packet(tmp_path, m
 @pytest.mark.asyncio
 async def test_a_nudged_leagues_fresh_reply_goes_in_the_same_pass(tmp_path, monkeypatch):
     """#123 F11: with the watch on, maintenance's reply waits out the settle
-    time inside the nudged pass, so it is sent there (where the league starts
-    no poller) rather than by a later ordinary sync that would."""
+    time inside the nudged pass, so it is sent there (where the chain's limit
+    holds) rather than by a later ordinary sync that would start it afresh."""
     d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
     d.config["daemon"].update(outbound_watch=True, outbound_settle=0.05)
     loop = asyncio.get_running_loop()
@@ -568,7 +569,7 @@ async def test_a_nudged_leagues_fresh_reply_goes_in_the_same_pass(tmp_path, monk
             return 0
 
     monkeypatch.setattr(d, "_client", lambda: Replies())
-    await d._upload_replies(nudged={L555}, only={"BRE_555@sj2"})
+    await d._upload_replies(nudged={L555: 5}, only={"BRE_555@sj2"})  # past the limit
     assert ran_at and ran_at[0] >= 0.05
     assert d._pollers == {}
 
@@ -605,28 +606,122 @@ def test_a_packet_in_a_league_no_other_client_plays_asks_for_nothing(tmp_path):
     assert d._pollers == {}
 
 
-@pytest.mark.asyncio
-async def test_a_league_synced_by_its_poller_starts_no_poller_of_its_own(tmp_path, monkeypatch):
-    d = _quiet_daemon(_shared_config(tmp_path)[0])
-    _polls(d, 0.01)
-    _hub_answers(monkeypatch)
-    sent = {"BRE_555@sj1": {"uploaded": 1}, "BRE_666@sj1": {"uploaded": 1}}
-
+def _sends(d, monkeypatch, sent):
     class Sent:
-        metrics = {"total_uploaded": 2, "total_downloaded": 0, "errors": [], "leagues": sent}
+        metrics = {"total_uploaded": len(sent), "total_downloaded": 0, "errors": [],
+                   "leagues": sent}
 
         async def run(self, locked=False, upload_only=False, only=None):
             return 0
 
     monkeypatch.setattr(d, "_client", lambda: Sent())
-    d._nudge_started = {L555}          # 555B's poller found its packet
+
+
+@pytest.mark.asyncio
+async def test_a_poller_started_sync_that_sends_polls_again(tmp_path, monkeypatch):
+    """eqx-hl, 2027-01-01: sj1 answered the packet a poll fetched, and the
+    hub's answer to that waited 8 minutes for the regular sync."""
+    d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
+    _polls(d, 0.01)
+    asked = _hub_answers(monkeypatch, ["BRE_555@sj1"])
+    _sends(d, monkeypatch, {"BRE_555@sj1": {"uploaded": 1}})
+    d._nudge_started = {L555: 1}       # a poll asked for this sync
     await d._run_sync({"BRE_555@sj1", "BRE_555@sj2"})
-    assert set(d._pollers) == {("BRE", "666")}   # 666B may still ask
+    assert d._poll_hops == {L555: 1}
+    await d._pollers[L555]
+    assert asked == [["BRE_555@sj1", "BRE_555@sj2"]]   # the sender's own answer found
+    assert d._nudge_started == {L555: 2}                # one further along the chain
+
+
+@pytest.mark.asyncio
+async def test_the_chain_of_polls_stops_at_local_nudge_hops(tmp_path, monkeypatch):
+    d = _quiet_daemon(_shared_config(tmp_path)[0])
+    d.config["daemon"]["local_nudge_hops"] = 2
+    _polls(d, 0.01)
+    _hub_answers(monkeypatch, ["BRE_555@sj2"])
+    _sends(d, monkeypatch, {"BRE_555@sj1": {"uploaded": 1}, "BRE_666@sj1": {"uploaded": 1}})
+    d._nudge_started = {L555: 3}       # third poll-asked sync in a row
+    await d._run_sync({"BRE_555@sj1", "BRE_555@sj2"})
+    assert set(d._pollers) == {("BRE", "666")}   # 555B's chain is over; 666B's is new
     await d._pollers[("BRE", "666")]
-    assert d._nudge_started == set()
-    await d._run_sync()                # and the next ordinary sync may for 555B
-    assert L555 in d._pollers
+    assert d._nudge_started == {("BRE", "666"): 1}
+    await d._run_sync()                # the next ordinary sync starts 555B afresh
+    assert d._poll_hops.get(L555) == 0
     await asyncio.gather(*d._pollers.values())
+
+
+@pytest.mark.asyncio
+async def test_the_last_sync_of_a_chain_says_so(tmp_path, monkeypatch):
+    d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
+    d.config["daemon"]["local_nudge_hops"] = 0   # the one-hop rule of 0.11
+    _polls(d, 0.01)
+    _hub_answers(monkeypatch, ["BRE_555@sj2"])
+    d._nudge({"BRE_555@sj1": {"uploaded": 1}})
+    await d._pollers[L555]
+    assert d._nudge_started == {L555: 1}
+    assert any("local_nudge_hops' limit" in msg for _, msg in d.logged)
+
+
+@pytest.mark.asyncio
+async def test_a_packet_for_the_sender_alone_keeps_the_polls_for_the_others(
+        tmp_path, monkeypatch):
+    """PR #129 F1: sj1's own packet at the first poll; sj2's only at the
+    second. The first find syncs the league, and the polls go on for sj2."""
+    d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
+    _polls(d, 0.01, 0.03)
+    asked = _hub_answers(monkeypatch, ["BRE_555@sj1"], ["BRE_555@sj2"])
+    d._nudge({"BRE_555@sj1": {"uploaded": 1}})
+    poller = d._pollers[L555]
+    await asyncio.sleep(0.02)
+    assert d._take_asked() == {"BRE_555@sj1", "BRE_555@sj2"}   # the first find
+    d._nudge_started.clear()           # that sync ran, and sent nothing
+    await poller
+    assert asked == [["BRE_555@sj1", "BRE_555@sj2"], ["BRE_555@sj2"]]
+    assert d._take_asked() == {"BRE_555@sj1", "BRE_555@sj2"}   # and sj2's
+    assert d._nudge_started == {L555: 2}                        # one hop on
+
+
+@pytest.mark.asyncio
+async def test_two_finds_before_the_sync_runs_are_one_hop(tmp_path, monkeypatch):
+    """PR #129 F4: both finds come while the first sync waits its turn."""
+    d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
+    d.config["daemon"]["local_nudge_hops"] = 1
+    _polls(d, 0.01, 0.02)
+    asked = _hub_answers(monkeypatch, ["BRE_555@sj1"], ["BRE_555@sj2"])
+    d._nudge({"BRE_555@sj1": {"uploaded": 1}})
+    await d._pollers[L555]
+    assert len(asked) == 2
+    assert d._nudge_started == {L555: 1}    # one pending sync, still its first hop
+
+
+@pytest.mark.asyncio
+async def test_a_player_packet_in_a_poll_asked_sync_starts_the_chain_afresh(
+        tmp_path, monkeypatch):
+    """PR #129 F2: the watch and a poll at the chain's limit ask for one sync."""
+    d, dirs = _watching(tmp_path)
+    _polls(d, 0.01)
+    _hub_answers(monkeypatch)
+    _sends(d, monkeypatch, {"BRE_555@sj1": {"uploaded": 1}})
+    (dirs["aout"] / "555B0201.001").write_bytes(b"x")
+    d._outbound_ready()
+    d._nudge_started = {L555: 5}       # a poll past the limit asked too
+    d._ask({"BRE_555@sj1", "BRE_555@sj2"})
+    assert await asyncio.wait_for(d._wait(30), timeout=10)
+    await d._run_sync(d._take_asked())
+    assert d._poll_hops == {L555: 0}   # the player's packet is polled for
+    await d._pollers[L555]
+
+
+@pytest.mark.asyncio
+async def test_a_fresh_packet_restarts_a_long_chain(tmp_path, monkeypatch):
+    d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
+    _polls(d, 0.05)
+    _hub_answers(monkeypatch)
+    d._nudge({"BRE_555@sj1": {"uploaded": 1}}, chain={L555: 4})
+    assert d._poll_hops == {L555: 4}
+    d._nudge({"BRE_555@sj2": {"uploaded": 1}})    # a player's packet, from the watch
+    assert d._poll_hops == {L555: 0}
+    await d._pollers[L555]
 
 
 @pytest.mark.asyncio
@@ -750,6 +845,9 @@ async def test_the_wait_ends_for_a_new_outbound_packet(tmp_path):
     ("local_nudge_polls = [10, 5]", "local_nudge_polls"),
     ("local_nudge_polls = [0]", "local_nudge_polls"),
     ('local_nudge_polls = "5"', "local_nudge_polls"),
+    ("local_nudge_hops = -1", "local_nudge_hops"),
+    ("local_nudge_hops = 2.5", "local_nudge_hops"),
+    ("local_nudge_hops = true", "local_nudge_hops"),
     ("outbound_watch = 1", "outbound_watch"),
     ("outbound_settle = -1", "outbound_settle"),
 ])
