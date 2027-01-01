@@ -680,7 +680,10 @@ class NovaDaemon:
                 if found:
                     copies = {lg.key for lg in config_leagues(self.config)
                               if lg.enabled and (lg.game_type.upper(), lg.number) == league_id}
-                    hop = self._poll_hops.get(league_id, 0) + 1
+                    # A sync already pending for this league keeps its hop:
+                    # two finds merged into one sync are one step (#129 F4)
+                    hop = self._nudge_started.setdefault(
+                        league_id, self._poll_hops.get(league_id, 0) + 1)
                     limit = self.config["daemon"].get("local_nudge_hops",
                                                       DEFAULT_LOCAL_NUDGE_HOPS)
                     self.log("INFO", f"The hub has a packet for {', '.join(found)} "
@@ -690,8 +693,6 @@ class NovaDaemon:
                                         f"; the {hop - 1} answers in a row before this one are"
                                         f" local_nudge_hops' limit, so any packet this sync"
                                         f" sends waits for the regular sync"))
-                    self._nudge_started[league_id] = max(
-                        hop, self._nudge_started.get(league_id, 0))
                     self._ask(copies)
                     senders = self._poll_senders.get(league_id, set())
                     rest = [lg for lg in others if lg.key not in senders]

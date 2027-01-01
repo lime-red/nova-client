@@ -682,6 +682,19 @@ async def test_a_packet_for_the_sender_alone_keeps_the_polls_for_the_others(
 
 
 @pytest.mark.asyncio
+async def test_two_finds_before_the_sync_runs_are_one_hop(tmp_path, monkeypatch):
+    """PR #129 F4: both finds come while the first sync waits its turn."""
+    d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
+    d.config["daemon"]["local_nudge_hops"] = 1
+    _polls(d, 0.01, 0.02)
+    asked = _hub_answers(monkeypatch, ["BRE_555@sj1"], ["BRE_555@sj2"])
+    d._nudge({"BRE_555@sj1": {"uploaded": 1}})
+    await d._pollers[L555]
+    assert len(asked) == 2
+    assert d._nudge_started == {L555: 1}    # one pending sync, still its first hop
+
+
+@pytest.mark.asyncio
 async def test_a_player_packet_in_a_poll_asked_sync_starts_the_chain_afresh(
         tmp_path, monkeypatch):
     """PR #129 F2: the watch and a poll at the chain's limit ask for one sync."""
