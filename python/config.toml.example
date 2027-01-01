@@ -4,6 +4,8 @@ client_id = ""
 client_secret = ""
 
 [bbs]
+# The name the hub has for this BBS. Only a label: the games route by BBS index
+# and FidoNet address, so --validate only warns if the nodes file differs.
 name = "My BBS"
 
 # A local league (two copies of one league on this BBS, each its own member of

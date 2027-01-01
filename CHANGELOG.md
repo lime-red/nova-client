@@ -16,6 +16,11 @@ Python-only release, which is the code that had been running in production.
   every copy of the league, and a sync they asked for may poll again up to
   `[daemon] local_nudge_hops` times in a row (default 4).
 
+- **Advice on a BBS name that differs from the hub's** (Python and PowerShell, #127).
+  `--test-connection`, `-TestConnection` and `config.psd1.example` said the games need the
+  names to match, or that a mismatch misroutes packets. BRE and FE route by index and
+  FidoNet address. They now say the name is only a label and point at the index to check.
+
 ## [0.11.1] — 2027-01-01
 
 A BBS name that differs from the game's nodes file no longer stops the daemon from
