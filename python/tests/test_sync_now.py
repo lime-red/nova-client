@@ -51,7 +51,7 @@ outbound_dir = "{tmp_path / 'out'}"
     d.logged = []
     d.log = lambda level, msg: d.logged.append((level, msg))
 
-    async def fake_sync():
+    async def fake_sync(only=None):
         loop = asyncio.get_running_loop()
         d.running += 1
         d.overlapped |= d.running > 1

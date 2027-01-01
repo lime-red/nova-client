@@ -11,7 +11,7 @@ import time
 import traceback
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 import aiohttp
 import toml
@@ -135,6 +135,11 @@ class NovaHubClient:
         # for metrics.json. None from a one-shot run, which has no maintenance
         # to judge by, so the keys are left out rather than written as 0.
         self.unprocessed = unprocessed
+        # With the daemon's outbound_watch (#120): seconds a packet must have
+        # gone unchanged before it is sent. None sends everything, as after a
+        # game run that has finished.
+        self.outbound_settle: Optional[float] = None
+        self.only: Optional[Set[str]] = None
         self.upload_only = False
         self.metrics: Dict[str, Any] = {
             "start_time": datetime.now().isoformat(),
@@ -266,13 +271,18 @@ class NovaHubClient:
 
         return safe_name
 
-    async def run(self, locked: bool = False, upload_only: bool = False):
+    async def run(self, locked: bool = False, upload_only: bool = False,
+                  only: Optional[Set[str]] = None):
         """Execute one complete sync run.
 
         locked: the caller (the daemon) already holds the instance lock.
         upload_only: send outbound packets and download nothing, for the pass
         after maintenance has written replies.
+        only: sync just these leagues (League.key), for the daemon's per-league
+        syncs (#120): a packet written in one league, or one the hub has for
+        it, syncs that league and no other.
         """
+        self.only = only
         if locked:
             return await self._run(upload_only)
 
@@ -312,7 +322,12 @@ class NovaHubClient:
         ) as session:
             self.session = session
 
-            enabled = [lg for lg in config_leagues(self.config) if lg.enabled]
+            enabled = [lg for lg in config_leagues(self.config)
+                       if lg.enabled and (self.only is None or lg.key in self.only)]
+            if not enabled and self.only is not None:
+                # The league asked for is gone from the config since: nothing to do
+                self.log("DEBUG", f"No enabled league among {', '.join(sorted(self.only))}")
+                return 0
             if not enabled:
                 # Still sign in, as every client, so a BBS with no league yet
                 # learns whether its credentials work.
@@ -500,6 +515,18 @@ class NovaHubClient:
             if not file.is_file():
                 continue
             if self.is_packet_file(file.name, game_type, league_number, league_config):
+                if self.outbound_settle is not None:
+                    try:
+                        age = time.time() - file.stat().st_mtime
+                    except OSError:
+                        continue
+                    if age < self.outbound_settle:
+                        # A game may still be writing it: sending and deleting
+                        # it now would lose the rest. The watch syncs again
+                        # once it has settled.
+                        self.log("DEBUG", f"Not sending {file.name} yet: written "
+                                          f"{age:.1f}s ago", league_number)
+                        continue
                 packet_files.append(file)
             elif game_type.upper() == "IB" and file.suffix.lower() == ".brp":
                 # The game names a packet without node numbers until it has a
@@ -1024,6 +1051,31 @@ class NovaHubClient:
             worst = max(worst, await self._check_identity())
         return worst
 
+    async def waiting(self, copies: List[League]) -> List[str]:
+        """The first of these copies the hub has an unread packet for, as
+        [key], or []. Reads the lists only: nothing is downloaded or marked.
+        Stops at the first, since the sync that follows visits every copy. For
+        the daemon's local nudge (#120), which asks this a few times after a
+        copy sends a packet rather than syncing before the hub has processed
+        it."""
+        timeout = aiohttp.ClientTimeout(
+            total=self.config.get("sync", {}).get("timeout_seconds", 120)
+        )
+        async with aiohttp.ClientSession(
+            timeout=timeout, headers={"User-Agent": USER_AGENT}
+        ) as session:
+            self.session = session
+            for league in copies:
+                if league.identity not in self.identities:
+                    continue
+                self.use_identity(league.identity)
+                if not self._cached_token() and not await self.get_token():
+                    continue
+                self._league_key = league.key
+                if await self.list_packets(league.game_type, league.number, unread=True):
+                    return [league.key]
+        return []
+
     async def _check_identity(self) -> int:
         hub = self.config["hub"]["url"].rstrip("/")
         print(f"Testing the connection to {hub} as {self.credentials.client_id}"
@@ -1141,7 +1193,18 @@ class NovaHubClient:
         metrics_file = Path(
             self.config.get("sync", {}).get("metrics_file", "metrics.json")
         )
-        metrics_file.write_text(json.dumps(self.metrics, indent=2))
+        report = dict(self.metrics)
+        if self.only is not None:
+            # A sync of some leagues only: the file keeps the others' last
+            # figures. Only the file: self.metrics stays this run's, which the
+            # daemon acts on.
+            try:
+                before = json.loads(metrics_file.read_text()).get("leagues", {})
+            except (OSError, ValueError, AttributeError):
+                before = {}
+            if isinstance(before, dict):
+                report["leagues"] = {**before, **self.metrics["leagues"]}
+        metrics_file.write_text(json.dumps(report, indent=2))
 
         self.log("INFO", "=== Run Summary ===")
         self.log("INFO", f"Total Uploaded: {self.metrics['total_uploaded']}")

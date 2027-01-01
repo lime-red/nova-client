@@ -7,8 +7,11 @@ copy. No suffix, and no [clients] at all, is the default identity, so a config
 from before this change means what it always did.
 """
 
+import asyncio
 import json
+import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -330,38 +333,432 @@ def _quiet_daemon(config):
     return d
 
 
-def test_a_packet_sent_in_a_shared_league_asks_for_one_more_sync(tmp_path):
+def _polls(d, *at):
+    d.config["daemon"]["local_nudge_polls"] = list(at)
+
+
+def _hub_answers(monkeypatch, *answers):
+    """NovaHubClient.waiting returns these in turn, recording each ask."""
+    asked = []
+    queue = list(answers)
+
+    async def waiting(self, copies):
+        asked.append(sorted(league.key for league in copies))
+        return queue.pop(0) if queue else []
+
+    monkeypatch.setattr(daemon_module.NovaHubClient, "waiting", waiting)
+    return asked
+
+
+L555 = ("BRE", "555")
+
+
+def _shared_config(tmp_path, url="http://127.0.0.1:9"):
+    """_local_config plus a second shared league, 666B, played by sj1 and sj2."""
+    config, dirs = _local_config(tmp_path, url)
+    for name in ("sj1", "sj2"):
+        for kind in ("in", "out"):
+            (tmp_path / f"666{name}{kind}").mkdir()
+    text = Path(config).read_text()
+    text += "".join(f"""
+[leagues.BRE.666.{name}]
+enabled = true
+bbs_index = {index}
+inbound_dir = "{tmp_path / f'666{name}in'}"
+outbound_dir = "{tmp_path / f'666{name}out'}"
+sent_action = "delete"
+""" for name, index in (("sj1", 2), ("sj2", 3)))
+    Path(config).write_text(text)
+    return config, dirs
+
+
+@pytest.mark.asyncio
+async def test_the_nudge_waits_for_the_hub_then_syncs_that_league(tmp_path, monkeypatch):
+    """#120: the hub needs a few seconds to turn sj1's packet into one for
+    sj2, so the daemon asks it a few times, then syncs 555B only."""
     d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
+    _polls(d, 0.01, 0.02, 0.03)
+    asked = _hub_answers(monkeypatch, [], ["BRE_555@sj2"])
     d._nudge({"BRE_555@sj1": {"uploaded": 1}})
+    assert not d._sync_now.is_set()  # not before the hub has had its moment
+    await d._pollers[L555]
+    assert asked == [["BRE_555@sj2"], ["BRE_555@sj2"]]  # stopped at the packet
     assert d._sync_now.is_set()
-    assert any("syncing again now" in msg for _, msg in d.logged)
+    assert d._take_asked() == {"BRE_555@sj1", "BRE_555@sj2"}  # that league, no other
+    assert L555 in d._nudge_started
+    assert L555 not in d._pollers
+    assert any("The hub has a packet for BRE_555@sj2" in msg for _, msg in d.logged)
+
+
+@pytest.mark.asyncio
+async def test_the_nudge_gives_up_after_its_last_poll(tmp_path, monkeypatch):
+    d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
+    _polls(d, 0.01, 0.02)
+    asked = _hub_answers(monkeypatch)
+    d._nudge({"BRE_555@sj2": {"uploaded": 1}})
+    await d._pollers[L555]
+    assert asked == [["BRE_555@sj1"], ["BRE_555@sj1"]]
+    assert not d._sync_now.is_set()
+    assert any("the next sync fetches it" in msg for _, msg in d.logged)
+
+
+@pytest.mark.asyncio
+async def test_each_league_polls_on_its_own(tmp_path, monkeypatch):
+    """Lime, on #123: leagues must not clonk together. Two shared leagues get
+    a poller each; one finding its packet syncs only that league, and the
+    other keeps asking for its own."""
+    d = _quiet_daemon(_shared_config(tmp_path)[0])
+    _polls(d, 0.01, 0.03)
+    asked = []
+
+    async def waiting(self, copies):
+        keys = sorted(league.key for league in copies)
+        asked.append(keys)
+        return ["BRE_555@sj2"] if keys == ["BRE_555@sj2"] else []
+
+    monkeypatch.setattr(daemon_module.NovaHubClient, "waiting", waiting)
+    d._nudge({"BRE_555@sj1": {"uploaded": 1}, "BRE_666@sj2": {"uploaded": 1}})
+    assert set(d._pollers) == {L555, ("BRE", "666")}
+    await asyncio.gather(*d._pollers.values())
+    assert d._take_asked() == {"BRE_555@sj1", "BRE_555@sj2"}
+    assert asked.count(["BRE_666@sj1"]) == 2   # 666B went on to its last poll
+    assert asked.count(["BRE_555@sj2"]) == 1   # 555B stopped at its packet
+
+
+@pytest.mark.asyncio
+async def test_a_sync_meanwhile_does_not_end_the_polls(tmp_path, monkeypatch):
+    """#123 F3, F7: nothing ties what another sync fetched to the packet
+    waited for, so the schedule runs on."""
+    d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
+    _polls(d, 0.02, 0.04)
+    asked = _hub_answers(monkeypatch, [], ["BRE_555@sj2"])
+    d._nudge({"BRE_555@sj1": {"uploaded": 1}})
+    d.stats["sync_count"] += 1          # a sync that fetched something for sj2
+    await d._pollers[L555]
+    assert len(asked) == 2 and d._sync_now.is_set()
+
+
+@pytest.mark.asyncio
+async def test_polls_due_during_a_sync_wait_for_it_and_ask_once(tmp_path, monkeypatch):
+    """#123 F4: a long game run must not use up the schedule unasked."""
+    d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
+    _polls(d, 0.01, 0.02, 0.03)
+    asked = _hub_answers(monkeypatch)
+    d._syncing = True
+    d._sync_idle.clear()
+    d._nudge({"BRE_555@sj1": {"uploaded": 1}})
+    await asyncio.sleep(0.06)
+    assert asked == []                 # nothing asked while the sync ran
+    d._syncing = False
+    d._sync_idle.set()
+    await d._pollers[L555]
+    assert len(asked) == 1             # one ask for the three that came due
+
+
+@pytest.mark.asyncio
+async def test_a_new_nudge_keeps_the_copies_the_last_one_waited_for(tmp_path, monkeypatch):
+    """#123 F2, within one league"""
+    d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
+    _polls(d, 0.05)
+    asked = _hub_answers(monkeypatch)
+    d._nudge({"BRE_555@sj1": {"uploaded": 1}})   # waits for sj2
+    first = d._pollers[L555]
+    d._nudge({"BRE_555@sj2": {"uploaded": 1}})   # and now for sj1
+    assert first.cancelling()
+    await d._pollers[L555]
+    assert asked == [["BRE_555@sj1", "BRE_555@sj2"]]
+
+
+@pytest.mark.asyncio
+async def test_the_nudge_fetches_a_reply_the_hub_publishes_later(
+        mock_server_url, mock_storage, tmp_path):
+    """#123 F6: the real daemon and mock hub, the reply appearing only after
+    the daemon has started asking."""
+    _register(mock_storage)
+    config, dirs = _local_config(tmp_path, mock_server_url)
+    d = _quiet_daemon(config)
+    _polls(d, 0.02, 0.15, 0.3, 0.6)
+    (dirs["aout"] / "555B0201.001").write_bytes(b"out")
+    await d._run_sync()
+    assert L555 in d._pollers
+    reply = dict(mock_storage.packets[-1], id=mock_storage.next_packet_id, source="01",
+                 dest="03", filename="555B0103.002", sequence=2, file_data=b"reply",
+                 file_size=5, retrieved_at=None)
+    mock_storage.next_packet_id += 1
+    asyncio.get_running_loop().call_later(0.08, mock_storage.packets.append, reply)
+    assert await d._wait(5)
+    only = d._take_asked()
+    assert only == {"BRE_555@sj1", "BRE_555@sj2"}
+    await d._run_sync(only)
+    assert (dirs["bin"] / "555B0103.002").read_bytes() == b"reply"
+    assert L555 not in d._pollers      # the league's own sync asked for no more
+
+
+@pytest.mark.asyncio
+async def test_a_packet_found_during_another_leagues_sync_is_still_asked_for(
+        tmp_path, monkeypatch):
+    """#123 F9"""
+    d = _quiet_daemon(_shared_config(tmp_path)[0])
+    _polls(d, 0.01)
+    _hub_answers(monkeypatch, ["BRE_666@sj2"])
+    d._nudge({"BRE_666@sj1": {"uploaded": 1}})
+    d._syncing = True                  # 555B's own sync, say, under way
+    d.stats["sync_count"] += 1
+    await d._pollers[("BRE", "666")]
+    assert d._take_asked() == {"BRE_666@sj1", "BRE_666@sj2"}
+
+
+@pytest.mark.asyncio
+async def test_a_league_sync_takes_only_its_own_nudge_marker(tmp_path, monkeypatch):
+    """#123 F10"""
+    d = _quiet_daemon(_shared_config(tmp_path)[0])
+    _polls(d)
+
+    class Quiet:
+        metrics = {"total_uploaded": 0, "total_downloaded": 0, "errors": [], "leagues": {}}
+
+        async def run(self, locked=False, upload_only=False, only=None):
+            return 0
+
+    monkeypatch.setattr(d, "_client", lambda: Quiet())
+    d._nudge_started = {L555, ("BRE", "666")}
+    await d._run_sync({"BRE_555@sj1", "BRE_555@sj2"})
+    assert d._nudge_started == {("BRE", "666")}
+
+
+@pytest.mark.asyncio
+async def test_with_the_watch_the_reply_upload_leaves_a_fresh_packet(tmp_path, monkeypatch):
+    """#123 F1: the pass after maintenance settles packets too."""
+    d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
+    d.config["daemon"].update(outbound_watch=True, outbound_settle=7)
+    seen = []
+
+    class Replies:
+        metrics = {"total_uploaded": 0, "errors": [], "leagues": {}}
+        outbound_settle = None
+
+        async def run(self, locked=False, upload_only=False, only=None):
+            seen.append((self.outbound_settle, upload_only, only))
+            return 0
+
+    monkeypatch.setattr(d, "_client", lambda: Replies())
+    d.config["daemon"]["outbound_settle"] = 0.05
+    await d._upload_replies(only={"BRE_555@sj1"})
+    assert seen == [(0.05, True, {"BRE_555@sj1"})]
+
+
+@pytest.mark.asyncio
+async def test_a_nudged_leagues_fresh_reply_goes_in_the_same_pass(tmp_path, monkeypatch):
+    """#123 F11: with the watch on, maintenance's reply waits out the settle
+    time inside the nudged pass, so it is sent there (where the league starts
+    no poller) rather than by a later ordinary sync that would."""
+    d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
+    d.config["daemon"].update(outbound_watch=True, outbound_settle=0.05)
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    ran_at = []
+
+    class Replies:
+        metrics = {"total_uploaded": 1, "errors": [],
+                   "leagues": {"BRE_555@sj2": {"uploaded": 1}}}
+        outbound_settle = None
+
+        async def run(self, locked=False, upload_only=False, only=None):
+            ran_at.append(loop.time() - start)
+            return 0
+
+    monkeypatch.setattr(d, "_client", lambda: Replies())
+    await d._upload_replies(nudged={L555}, only={"BRE_555@sj2"})
+    assert ran_at and ran_at[0] >= 0.05
+    assert d._pollers == {}
+
+
+@pytest.mark.asyncio
+async def test_a_failed_poll_is_not_the_end(tmp_path, monkeypatch):
+    d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
+    _polls(d, 0.01, 0.02)
+    calls = []
+
+    async def waiting(self, copies):
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("hub unreachable")
+        return ["BRE_555@sj2"]
+
+    monkeypatch.setattr(daemon_module.NovaHubClient, "waiting", waiting)
+    d._nudge({"BRE_555@sj1": {"uploaded": 1}})
+    await d._pollers[L555]
+    assert d._sync_now.is_set()
+    assert any(level == "WARNING" and "hub unreachable" in msg for level, msg in d.logged)
+
+
+def test_no_polls_means_no_nudge(tmp_path):
+    d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
+    _polls(d)
+    d._nudge({"BRE_555@sj1": {"uploaded": 1}})
+    assert d._pollers == {}
 
 
 def test_a_packet_in_a_league_no_other_client_plays_asks_for_nothing(tmp_path):
     d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
     d._nudge({"BRE_777": {"uploaded": 1}, "BRE_555@sj2": {"downloaded": 1}})
-    assert not d._sync_now.is_set()
+    assert d._pollers == {}
 
 
 @pytest.mark.asyncio
-async def test_a_sync_asked_for_that_way_never_asks_again(tmp_path, monkeypatch):
-    d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
+async def test_a_league_synced_by_its_poller_starts_no_poller_of_its_own(tmp_path, monkeypatch):
+    d = _quiet_daemon(_shared_config(tmp_path)[0])
+    _polls(d, 0.01)
+    _hub_answers(monkeypatch)
+    sent = {"BRE_555@sj1": {"uploaded": 1}, "BRE_666@sj1": {"uploaded": 1}}
 
     class Sent:
-        metrics = {"total_uploaded": 1, "total_downloaded": 0, "errors": [],
-                   "leagues": {"BRE_555@sj1": {"uploaded": 1}}}
+        metrics = {"total_uploaded": 2, "total_downloaded": 0, "errors": [], "leagues": sent}
 
-        async def run(self, locked=False, upload_only=False):
+        async def run(self, locked=False, upload_only=False, only=None):
             return 0
 
     monkeypatch.setattr(d, "_client", lambda: Sent())
-    await d._run_sync()
-    assert d._sync_now.is_set()        # the first one asks
-    d._sync_now.clear()
-    await d._run_sync()                # the one it asked for
-    assert not d._sync_now.is_set()    # does not ask again
-    await d._run_sync()                # but the next ordinary one may
-    assert d._sync_now.is_set()
+    d._nudge_started = {L555}          # 555B's poller found its packet
+    await d._run_sync({"BRE_555@sj1", "BRE_555@sj2"})
+    assert set(d._pollers) == {("BRE", "666")}   # 666B may still ask
+    await d._pollers[("BRE", "666")]
+    assert d._nudge_started == set()
+    await d._run_sync()                # and the next ordinary sync may for 555B
+    assert L555 in d._pollers
+    await asyncio.gather(*d._pollers.values())
+
+
+@pytest.mark.asyncio
+async def test_a_league_sync_leaves_the_other_leagues_alone(
+        mock_server_url, mock_storage, tmp_path):
+    _register(mock_storage)
+    config, dirs = _local_config(tmp_path, mock_server_url)
+    (dirs["aout"] / "555B0201.001").write_bytes(b"sj1")
+    (dirs["dout"] / "777B0201.001").write_bytes(b"default")
+    assert await NovaHubClient(config).run() == 0
+    (dirs["dout"] / "777B0201.002").write_bytes(b"default again")
+    (dirs["aout"] / "555B0201.002").write_bytes(b"sj1 again")
+    client = NovaHubClient(config)
+    assert await client.run(only={"BRE_555@sj1"}) == 0
+    assert not (dirs["aout"] / "555B0201.002").exists()
+    assert (dirs["dout"] / "777B0201.002").exists()      # not its turn
+    metrics = json.loads((tmp_path / "metrics.json").read_text())
+    assert metrics["leagues"]["BRE_555@sj1"]["uploaded"] == 1
+    assert metrics["leagues"]["BRE_777"]["uploaded"] == 1  # the last whole sync's figure, kept
+    assert "BRE_777" not in client.metrics["leagues"]      # but not as this run's (#123 F8)
+
+
+@pytest.mark.asyncio
+async def test_the_hub_is_asked_without_fetching_anything(
+        mock_server_url, mock_storage, tmp_path):
+    """NovaHubClient.waiting against the mock hub: it sees sj2's packet and
+    leaves it for the sync to download."""
+    _register(mock_storage)
+    config, dirs = _local_config(tmp_path, mock_server_url)
+    text = Path(config).read_text()
+    # sj2 doesn't sync in this pass, so the packet waits at the hub for it
+    Path(config).write_text(text.replace("[leagues.BRE.555.sj2]", "[leagues.BRE.555.sj2]\nenabled = false", 1))
+    (dirs["aout"] / "555B0203.001").write_bytes(b"from copy 2 to copy 3")
+    tokens = {}
+    assert await NovaHubClient(config, token_cache=tokens).run() == 0
+    Path(config).write_text(text)
+    client = NovaHubClient(config, token_cache=tokens)
+    copies = [lg for lg in leagues(client.config) if lg.section.startswith("leagues.BRE.555")]
+    assert await client.waiting(copies) == ["BRE_555@sj2"]
+    assert await client.waiting(copies) == ["BRE_555@sj2"]  # still unread
+    assert await NovaHubClient(config, token_cache=tokens).run() == 0
+    assert (dirs["bin"] / "555B0203.001").exists()
+
+
+# -- outbound watch (#120) -------------------------------------------------------------
+
+def _watching(tmp_path, settle=0):
+    config, dirs = _local_config(tmp_path, "http://127.0.0.1:9")
+    d = _quiet_daemon(config)
+    d.config["daemon"].update(outbound_watch=True, outbound_settle=settle)
+    return d, dirs
+
+
+def test_a_new_outbound_packet_asks_for_a_sync_once(tmp_path):
+    d, dirs = _watching(tmp_path)
+    assert not d._outbound_ready()
+    (dirs["aout"] / "555B0201.001").write_bytes(b"x")
+    assert not d._outbound_ready()     # first seen: not yet known to be still
+    assert d._outbound_ready() == {"BRE_555@sj1"}  # unchanged since: sync that league
+    assert not d._outbound_ready()     # and only once
+    assert any("555B0201.001: syncing BRE_555@sj1 now" in msg for _, msg in d.logged)
+
+
+def test_a_packet_still_being_written_waits(tmp_path):
+    d, dirs = _watching(tmp_path)
+    packet = dirs["aout"] / "555B0201.001"
+    packet.write_bytes(b"x")
+    d._outbound_ready()
+    packet.write_bytes(b"xy")          # grew since the last look
+    assert not d._outbound_ready()
+    assert d._outbound_ready()
+
+
+def test_a_packet_newer_than_outbound_settle_waits(tmp_path):
+    d, dirs = _watching(tmp_path, settle=60)
+    (dirs["aout"] / "555B0201.001").write_bytes(b"x")
+    d._outbound_ready()
+    assert not d._outbound_ready()
+    old = time.time() - 120
+    os.utime(dirs["aout"] / "555B0201.001", (old, old))
+    d._outbound_ready()
+    assert d._outbound_ready()
+
+
+def test_the_watch_ignores_what_is_not_a_packet_and_is_off_by_default(tmp_path):
+    d, dirs = _watching(tmp_path)
+    (dirs["aout"] / "notes.txt").write_bytes(b"x")
+    d._outbound_ready()
+    assert not d._outbound_ready()
+    d.config["daemon"]["outbound_watch"] = False
+    (dirs["aout"] / "555B0201.002").write_bytes(b"x")
+    d._outbound_ready()
+    assert not d._outbound_ready()
+    (tmp_path / "b").mkdir()
+    assert daemon_module.NovaDaemon(_local_config(tmp_path / "b", "http://x")[0]) \
+        .config["daemon"]["outbound_watch"] is False
+
+
+def test_a_sent_packet_of_the_same_name_counts_again(tmp_path):
+    d, dirs = _watching(tmp_path)
+    packet = dirs["aout"] / "555B0201.001"
+    packet.write_bytes(b"x")
+    d._outbound_ready()
+    assert d._outbound_ready()
+    packet.unlink()                    # the sync sent it
+    d._outbound_ready()
+    packet.write_bytes(b"x")
+    d._outbound_ready()
+    assert d._outbound_ready()
+
+
+@pytest.mark.asyncio
+async def test_the_wait_ends_for_a_new_outbound_packet(tmp_path):
+    d, dirs = _watching(tmp_path)
+    (dirs["aout"] / "555B0201.001").write_bytes(b"x")
+    assert await asyncio.wait_for(d._wait(30), timeout=10)
+    assert d._take_asked() == {"BRE_555@sj1"}
+
+
+@pytest.mark.parametrize("line, message", [
+    ("local_nudge_polls = [10, 5]", "local_nudge_polls"),
+    ("local_nudge_polls = [0]", "local_nudge_polls"),
+    ('local_nudge_polls = "5"', "local_nudge_polls"),
+    ("outbound_watch = 1", "outbound_watch"),
+    ("outbound_settle = -1", "outbound_settle"),
+])
+def test_bad_nudge_and_watch_settings_are_refused(tmp_path, line, message):
+    config = _local_config(tmp_path, "http://127.0.0.1:9")[0]
+    text = Path(config).read_text().replace("[daemon]\n", f"[daemon]\n{line}\n", 1)
+    Path(config).write_text(text)
+    with pytest.raises(ValueError, match=message):
+        daemon_module.NovaDaemon(config)
 
 
 # -- validation ---------------------------------------------------------------------
@@ -537,12 +934,14 @@ def test_the_daemon_follows_copies_added_to_its_config(tmp_path):
     assert set(d._maintained()) == {"BRE_555@sj1", "BRE_555@sj2"}
 
 
-def test_the_nudge_knows_one_league_however_its_game_is_spelt(tmp_path):
+@pytest.mark.asyncio
+async def test_the_nudge_knows_one_league_however_its_game_is_spelt(tmp_path):
     config = _local_config(tmp_path, "http://127.0.0.1:9")[0]
     Path(config).write_text(Path(config).read_text().replace("[leagues.BRE.555.sj2]", "[leagues.bre.555.sj2]"))
     d = _quiet_daemon(config)
     d._nudge({"bre_555@sj2": {"uploaded": 1}})
-    assert d._sync_now.is_set()
+    assert set(d._pollers) == {L555}
+    d._pollers[L555].cancel()
 
 
 def test_a_list_for_a_bbs_index_is_reported_not_a_crash(tmp_path):
