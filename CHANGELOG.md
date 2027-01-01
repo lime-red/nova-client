@@ -7,6 +7,12 @@ Python-only release, which is the code that had been running in production.
 
 ## [Unreleased]
 
+## [0.11.2] — 2027-01-01
+
+A local league's exchange keeps moving in seconds past the first answer, and the advice on a
+BBS name that differs from the hub's no longer suggests a routing fault. Works against any
+hub 0.11.1 did; the vendored spec is unchanged.
+
 ### Fixed
 
 - **The local-league nudge stopped after one answer** (Python). When a poll found a packet
@@ -15,6 +21,9 @@ Python-only release, which is the code that had been running in production.
   On eqx-hl the reply to sj1 then waited 8 minutes for the regular sync. Polls now cover
   every copy of the league, and a sync they asked for may poll again up to
   `[daemon] local_nudge_hops` times in a row (default 4).
+
+- **`daemon.py --validate` passed `[daemon]` settings the daemon refuses** (Python). It now
+  runs the daemon's own checks too, so the unit's `ExecStartPre` catches them before start.
 
 - **Advice on a BBS name that differs from the hub's** (Python and PowerShell, #127).
   `--test-connection`, `-TestConnection` and `config.psd1.example` said the games need the
