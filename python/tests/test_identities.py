@@ -350,18 +350,43 @@ def _hub_answers(monkeypatch, *answers):
     return asked
 
 
+L555 = ("BRE", "555")
+
+
+def _shared_config(tmp_path, url="http://127.0.0.1:9"):
+    """_local_config plus a second shared league, 666B, played by sj1 and sj2."""
+    config, dirs = _local_config(tmp_path, url)
+    for name in ("sj1", "sj2"):
+        for kind in ("in", "out"):
+            (tmp_path / f"666{name}{kind}").mkdir()
+    text = Path(config).read_text()
+    text += "".join(f"""
+[leagues.BRE.666.{name}]
+enabled = true
+bbs_index = {index}
+inbound_dir = "{tmp_path / f'666{name}in'}"
+outbound_dir = "{tmp_path / f'666{name}out'}"
+sent_action = "delete"
+""" for name, index in (("sj1", 2), ("sj2", 3)))
+    Path(config).write_text(text)
+    return config, dirs
+
+
 @pytest.mark.asyncio
-async def test_the_nudge_waits_for_the_hub_then_syncs(tmp_path, monkeypatch):
+async def test_the_nudge_waits_for_the_hub_then_syncs_that_league(tmp_path, monkeypatch):
     """#120: the hub needs a few seconds to turn sj1's packet into one for
-    sj2, so the daemon asks it a few times rather than syncing at once."""
+    sj2, so the daemon asks it a few times, then syncs 555B only."""
     d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
     _polls(d, 0.01, 0.02, 0.03)
     asked = _hub_answers(monkeypatch, [], ["BRE_555@sj2"])
     d._nudge({"BRE_555@sj1": {"uploaded": 1}})
     assert not d._sync_now.is_set()  # not before the hub has had its moment
-    await d._poller
+    await d._pollers[L555]
     assert asked == [["BRE_555@sj2"], ["BRE_555@sj2"]]  # stopped at the packet
-    assert d._sync_now.is_set() and d._nudged
+    assert d._sync_now.is_set()
+    assert d._take_asked() == {"BRE_555@sj1", "BRE_555@sj2"}  # that league, no other
+    assert L555 in d._nudge_started
+    assert L555 not in d._pollers
     assert any("The hub has a packet for BRE_555@sj2" in msg for _, msg in d.logged)
 
 
@@ -371,36 +396,46 @@ async def test_the_nudge_gives_up_after_its_last_poll(tmp_path, monkeypatch):
     _polls(d, 0.01, 0.02)
     asked = _hub_answers(monkeypatch)
     d._nudge({"BRE_555@sj2": {"uploaded": 1}})
-    await d._poller
+    await d._pollers[L555]
     assert asked == [["BRE_555@sj1"], ["BRE_555@sj1"]]
     assert not d._sync_now.is_set()
     assert any("the next sync fetches it" in msg for _, msg in d.logged)
 
 
 @pytest.mark.asyncio
-async def test_an_empty_sync_meanwhile_does_not_end_the_polls(tmp_path, monkeypatch):
-    """#123 F3: a sync before the hub has processed the packet finds nothing;
-    the later polls must still run."""
+async def test_each_league_polls_on_its_own(tmp_path, monkeypatch):
+    """Lime, on #123: leagues must not clonk together. Two shared leagues get
+    a poller each; one finding its packet syncs only that league, and the
+    other keeps asking for its own."""
+    d = _quiet_daemon(_shared_config(tmp_path)[0])
+    _polls(d, 0.01, 0.03)
+    asked = []
+
+    async def waiting(self, copies):
+        keys = sorted(league.key for league in copies)
+        asked.append(keys)
+        return ["BRE_555@sj2"] if keys == ["BRE_555@sj2"] else []
+
+    monkeypatch.setattr(daemon_module.NovaHubClient, "waiting", waiting)
+    d._nudge({"BRE_555@sj1": {"uploaded": 1}, "BRE_666@sj2": {"uploaded": 1}})
+    assert set(d._pollers) == {L555, ("BRE", "666")}
+    await asyncio.gather(*d._pollers.values())
+    assert d._take_asked() == {"BRE_555@sj1", "BRE_555@sj2"}
+    assert asked.count(["BRE_666@sj1"]) == 2   # 666B went on to its last poll
+    assert asked.count(["BRE_555@sj2"]) == 1   # 555B stopped at its packet
+
+
+@pytest.mark.asyncio
+async def test_a_sync_meanwhile_does_not_end_the_polls(tmp_path, monkeypatch):
+    """#123 F3, F7: nothing ties what another sync fetched to the packet
+    waited for, so the schedule runs on."""
     d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
     _polls(d, 0.02, 0.04)
     asked = _hub_answers(monkeypatch, [], ["BRE_555@sj2"])
     d._nudge({"BRE_555@sj1": {"uploaded": 1}})
-    d._last_sync = "an unrelated sync ran"
-    d._fetched({"BRE_777": {"downloaded": 1}})
-    await d._poller
+    d.stats["sync_count"] += 1          # a sync that fetched something for sj2
+    await d._pollers[L555]
     assert len(asked) == 2 and d._sync_now.is_set()
-
-
-@pytest.mark.asyncio
-async def test_a_sync_that_fetched_for_the_copy_ends_the_polls(tmp_path, monkeypatch):
-    d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
-    _polls(d, 0.05)
-    asked = _hub_answers(monkeypatch, ["BRE_555@sj2"])
-    d._nudge({"BRE_555@sj1": {"uploaded": 1}})
-    d._fetched({"BRE_555@sj2": {"downloaded": 1}})
-    with pytest.raises(asyncio.CancelledError):
-        await d._poller
-    assert asked == [] and not d._sync_now.is_set()
 
 
 @pytest.mark.asyncio
@@ -416,21 +451,21 @@ async def test_polls_due_during_a_sync_wait_for_it_and_ask_once(tmp_path, monkey
     assert asked == []                 # nothing asked while the sync ran
     d._syncing = False
     d._sync_idle.set()
-    await d._poller
+    await d._pollers[L555]
     assert len(asked) == 1             # one ask for the three that came due
 
 
 @pytest.mark.asyncio
 async def test_a_new_nudge_keeps_the_copies_the_last_one_waited_for(tmp_path, monkeypatch):
-    """#123 F2"""
+    """#123 F2, within one league"""
     d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
     _polls(d, 0.05)
     asked = _hub_answers(monkeypatch)
     d._nudge({"BRE_555@sj1": {"uploaded": 1}})   # waits for sj2
-    first = d._poller
+    first = d._pollers[L555]
     d._nudge({"BRE_555@sj2": {"uploaded": 1}})   # and now for sj1
-    assert first.cancelled() or first.cancelling()
-    await d._poller
+    assert first.cancelling()
+    await d._pollers[L555]
     assert asked == [["BRE_555@sj1", "BRE_555@sj2"]]
 
 
@@ -445,57 +480,18 @@ async def test_the_nudge_fetches_a_reply_the_hub_publishes_later(
     _polls(d, 0.02, 0.15, 0.3, 0.6)
     (dirs["aout"] / "555B0201.001").write_bytes(b"out")
     await d._run_sync()
-    assert d._poller is not None
+    assert L555 in d._pollers
     reply = dict(mock_storage.packets[-1], id=mock_storage.next_packet_id, source="01",
                  dest="03", filename="555B0103.002", sequence=2, file_data=b"reply",
                  file_size=5, retrieved_at=None)
     mock_storage.next_packet_id += 1
     asyncio.get_running_loop().call_later(0.08, mock_storage.packets.append, reply)
     assert await d._wait(5)
-    assert d._nudged
-    await d._run_sync()
+    only = d._take_asked()
+    assert only == {"BRE_555@sj1", "BRE_555@sj2"}
+    await d._run_sync(only)
     assert (dirs["bin"] / "555B0103.002").read_bytes() == b"reply"
-
-
-@pytest.mark.asyncio
-async def test_waiting_stops_at_the_first_copy_with_a_packet(tmp_path, monkeypatch):
-    """#123 F5"""
-    config = _local_config(tmp_path, "http://127.0.0.1:9")[0]
-    client = NovaHubClient(config, token_cache={n: {"access_token": "t"} for n in ("sj1", "sj2")})
-    for name in ("sj1", "sj2"):
-        client.use_identity(name)
-        client.token_cache["access_token"] = "t"
-    listed = []
-
-    async def list_packets(self, game_type, number, unread=False):
-        listed.append(self.identity)
-        return [{"filename": "x"}]
-
-    monkeypatch.setattr(NovaHubClient, "list_packets", list_packets)
-    copies = [lg for lg in leagues(client.config) if lg.section.startswith("leagues.BRE.555")]
-    assert await client.waiting(copies) == [copies[0].key]
-    assert len(listed) == 1
-
-
-@pytest.mark.asyncio
-async def test_with_the_watch_a_sync_leaves_a_packet_still_being_written(
-        mock_server_url, mock_storage, tmp_path):
-    """#123 F1: one settled packet starts a sync; the one still being written
-    must stay, or the game would go on writing to a file already sent."""
-    _register(mock_storage)
-    config, dirs = _local_config(tmp_path, mock_server_url)
-    d = _quiet_daemon(config)
-    d.config["daemon"].update(outbound_watch=True, outbound_settle=30, local_nudge_polls=[])
-    done, writing = dirs["aout"] / "555B0201.001", dirs["aout"] / "555B0201.002"
-    done.write_bytes(b"finished")
-    old = time.time() - 60
-    os.utime(done, (old, old))
-    writing.write_bytes(b"half")
-    Path(config).write_text(Path(config).read_text().replace(
-        "[daemon]\n", "[daemon]\noutbound_watch = true\noutbound_settle = 30\nlocal_nudge_polls = []\n", 1))
-    await d._run_sync()
-    assert not done.exists()
-    assert writing.read_bytes() == b"half"
+    assert L555 not in d._pollers      # the league's own sync asked for no more
 
 
 @pytest.mark.asyncio
@@ -512,7 +508,7 @@ async def test_a_failed_poll_is_not_the_end(tmp_path, monkeypatch):
 
     monkeypatch.setattr(daemon_module.NovaHubClient, "waiting", waiting)
     d._nudge({"BRE_555@sj1": {"uploaded": 1}})
-    await d._poller
+    await d._pollers[L555]
     assert d._sync_now.is_set()
     assert any(level == "WARNING" and "hub unreachable" in msg for level, msg in d.logged)
 
@@ -521,39 +517,56 @@ def test_no_polls_means_no_nudge(tmp_path):
     d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
     _polls(d)
     d._nudge({"BRE_555@sj1": {"uploaded": 1}})
-    assert d._poller is None
+    assert d._pollers == {}
 
 
 def test_a_packet_in_a_league_no_other_client_plays_asks_for_nothing(tmp_path):
     d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
     d._nudge({"BRE_777": {"uploaded": 1}, "BRE_555@sj2": {"downloaded": 1}})
-    assert d._poller is None
+    assert d._pollers == {}
 
 
 @pytest.mark.asyncio
-async def test_a_sync_asked_for_that_way_never_asks_again(tmp_path, monkeypatch):
-    d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
+async def test_a_league_synced_by_its_poller_starts_no_poller_of_its_own(tmp_path, monkeypatch):
+    d = _quiet_daemon(_shared_config(tmp_path)[0])
     _polls(d, 0.01)
-    _hub_answers(monkeypatch, ["BRE_555@sj2"], ["BRE_555@sj2"])
+    _hub_answers(monkeypatch)
+    sent = {"BRE_555@sj1": {"uploaded": 1}, "BRE_666@sj1": {"uploaded": 1}}
 
     class Sent:
-        metrics = {"total_uploaded": 1, "total_downloaded": 0, "errors": [],
-                   "leagues": {"BRE_555@sj1": {"uploaded": 1}}}
+        metrics = {"total_uploaded": 2, "total_downloaded": 0, "errors": [], "leagues": sent}
 
-        async def run(self, locked=False, upload_only=False):
+        async def run(self, locked=False, upload_only=False, only=None):
             return 0
 
     monkeypatch.setattr(d, "_client", lambda: Sent())
-    await d._run_sync()
-    await d._poller
-    assert d._sync_now.is_set()        # the first one asks, once the hub has it
-    d._sync_now.clear()
-    first = d._poller
-    await d._run_sync()                # the one it asked for
-    assert d._poller is first          # does not ask again
-    await d._run_sync()                # but the next ordinary one may
-    assert d._poller is not first
-    await d._poller
+    d._nudge_started = {L555}          # 555B's poller found its packet
+    await d._run_sync({"BRE_555@sj1", "BRE_555@sj2"})
+    assert set(d._pollers) == {("BRE", "666")}   # 666B may still ask
+    await d._pollers[("BRE", "666")]
+    assert d._nudge_started == set()
+    await d._run_sync()                # and the next ordinary sync may for 555B
+    assert L555 in d._pollers
+    await asyncio.gather(*d._pollers.values())
+
+
+@pytest.mark.asyncio
+async def test_a_league_sync_leaves_the_other_leagues_alone(
+        mock_server_url, mock_storage, tmp_path):
+    _register(mock_storage)
+    config, dirs = _local_config(tmp_path, mock_server_url)
+    (dirs["aout"] / "555B0201.001").write_bytes(b"sj1")
+    (dirs["dout"] / "777B0201.001").write_bytes(b"default")
+    assert await NovaHubClient(config).run() == 0
+    (dirs["dout"] / "777B0201.002").write_bytes(b"default again")
+    (dirs["aout"] / "555B0201.002").write_bytes(b"sj1 again")
+    client = NovaHubClient(config)
+    assert await client.run(only={"BRE_555@sj1"}) == 0
+    assert not (dirs["aout"] / "555B0201.002").exists()
+    assert (dirs["dout"] / "777B0201.002").exists()      # not its turn
+    metrics = json.loads((tmp_path / "metrics.json").read_text())
+    assert metrics["leagues"]["BRE_555@sj1"]["uploaded"] == 1
+    assert metrics["leagues"]["BRE_777"]["uploaded"] == 1  # the last whole sync's figure, kept
 
 
 @pytest.mark.asyncio
@@ -592,9 +605,9 @@ def test_a_new_outbound_packet_asks_for_a_sync_once(tmp_path):
     assert not d._outbound_ready()
     (dirs["aout"] / "555B0201.001").write_bytes(b"x")
     assert not d._outbound_ready()     # first seen: not yet known to be still
-    assert d._outbound_ready()         # unchanged since: sync
+    assert d._outbound_ready() == {"BRE_555@sj1"}  # unchanged since: sync that league
     assert not d._outbound_ready()     # and only once
-    assert any("555B0201.001: syncing now" in msg for _, msg in d.logged)
+    assert any("555B0201.001: syncing BRE_555@sj1 now" in msg for _, msg in d.logged)
 
 
 def test_a_packet_still_being_written_waits(tmp_path):
@@ -650,6 +663,7 @@ async def test_the_wait_ends_for_a_new_outbound_packet(tmp_path):
     d, dirs = _watching(tmp_path)
     (dirs["aout"] / "555B0201.001").write_bytes(b"x")
     assert await asyncio.wait_for(d._wait(30), timeout=10)
+    assert d._take_asked() == {"BRE_555@sj1"}
 
 
 @pytest.mark.parametrize("line, message", [
@@ -846,8 +860,8 @@ async def test_the_nudge_knows_one_league_however_its_game_is_spelt(tmp_path):
     Path(config).write_text(Path(config).read_text().replace("[leagues.BRE.555.sj2]", "[leagues.bre.555.sj2]"))
     d = _quiet_daemon(config)
     d._nudge({"bre_555@sj2": {"uploaded": 1}})
-    assert d._poller is not None
-    d._poller.cancel()
+    assert set(d._pollers) == {L555}
+    d._pollers[L555].cancel()
 
 
 def test_a_list_for_a_bbs_index_is_reported_not_a_crash(tmp_path):

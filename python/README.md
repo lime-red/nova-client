@@ -110,9 +110,12 @@ game_folder = "/opt/bbs/doors/bre_sj2"
   game turns it into packets for the others, which takes a few seconds. So after a sync sends
   a packet in a league another client here also plays, the daemon asks the hub whether it has
   a packet for that client at each of `[daemon] local_nudge_polls` (seconds after sending;
-  default `[5, 10, 20, 40]`), and syncs as soon as it has. It reads the hub's lists only, and
-  stops early if a sync runs meanwhile. `local_nudge_polls = []` turns it off. A sync started
-  this way never asks again, so two copies answering each other can't keep it syncing.
+  default `[5, 10, 20, 40]`), and as soon as it has, syncs that league: every copy of it
+  here, and no other league. It reads the hub's lists only. Each league has its own poller,
+  so leagues never wait on, widen or cancel each other. A poll due during a sync waits for
+  it to finish. `local_nudge_polls = []` turns it off. A league synced because its poller
+  found a packet doesn't start another poller for itself from that sync, so two copies
+  answering each other can't keep it syncing.
 - Maintenance runs every client's leagues one at a time, as one daemon's always have.
   `maintenance_lock` is only needed between separate daemons.
 - In `metrics.json` and the logs a copy is `BRE_013@sj1` (with `"client": "sj1"`); the

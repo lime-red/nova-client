@@ -11,7 +11,7 @@ import time
 import traceback
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 import aiohttp
 import toml
@@ -139,6 +139,7 @@ class NovaHubClient:
         # gone unchanged before it is sent. None sends everything, as after a
         # game run that has finished.
         self.outbound_settle: Optional[float] = None
+        self.only: Optional[Set[str]] = None
         self.upload_only = False
         self.metrics: Dict[str, Any] = {
             "start_time": datetime.now().isoformat(),
@@ -270,13 +271,18 @@ class NovaHubClient:
 
         return safe_name
 
-    async def run(self, locked: bool = False, upload_only: bool = False):
+    async def run(self, locked: bool = False, upload_only: bool = False,
+                  only: Optional[Set[str]] = None):
         """Execute one complete sync run.
 
         locked: the caller (the daemon) already holds the instance lock.
         upload_only: send outbound packets and download nothing, for the pass
         after maintenance has written replies.
+        only: sync just these leagues (League.key), for the daemon's per-league
+        syncs (#120): a packet written in one league, or one the hub has for
+        it, syncs that league and no other.
         """
+        self.only = only
         if locked:
             return await self._run(upload_only)
 
@@ -316,7 +322,12 @@ class NovaHubClient:
         ) as session:
             self.session = session
 
-            enabled = [lg for lg in config_leagues(self.config) if lg.enabled]
+            enabled = [lg for lg in config_leagues(self.config)
+                       if lg.enabled and (self.only is None or lg.key in self.only)]
+            if not enabled and self.only is not None:
+                # The league asked for is gone from the config since: nothing to do
+                self.log("DEBUG", f"No enabled league among {', '.join(sorted(self.only))}")
+                return 0
             if not enabled:
                 # Still sign in, as every client, so a BBS with no league yet
                 # learns whether its credentials work.
@@ -1182,6 +1193,16 @@ class NovaHubClient:
         metrics_file = Path(
             self.config.get("sync", {}).get("metrics_file", "metrics.json")
         )
+        if self.only is not None:
+            # A sync of some leagues only: keep the others' last figures
+            try:
+                before = json.loads(metrics_file.read_text()).get("leagues", {})
+            except (OSError, ValueError, AttributeError):
+                before = {}
+            if isinstance(before, dict):
+                self.metrics["leagues"] = {**{k: v for k, v in before.items()
+                                              if k not in self.metrics["leagues"]},
+                                           **self.metrics["leagues"]}
         metrics_file.write_text(json.dumps(self.metrics, indent=2))
 
         self.log("INFO", "=== Run Summary ===")
