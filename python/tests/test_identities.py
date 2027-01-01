@@ -663,6 +663,43 @@ async def test_the_last_sync_of_a_chain_says_so(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_packet_for_the_sender_alone_keeps_the_polls_for_the_others(
+        tmp_path, monkeypatch):
+    """PR #129 F1: sj1's own packet at the first poll; sj2's only at the
+    second. The first find syncs the league, and the polls go on for sj2."""
+    d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
+    _polls(d, 0.01, 0.03)
+    asked = _hub_answers(monkeypatch, ["BRE_555@sj1"], ["BRE_555@sj2"])
+    d._nudge({"BRE_555@sj1": {"uploaded": 1}})
+    poller = d._pollers[L555]
+    await asyncio.sleep(0.02)
+    assert d._take_asked() == {"BRE_555@sj1", "BRE_555@sj2"}   # the first find
+    d._nudge_started.clear()           # that sync ran, and sent nothing
+    await poller
+    assert asked == [["BRE_555@sj1", "BRE_555@sj2"], ["BRE_555@sj2"]]
+    assert d._take_asked() == {"BRE_555@sj1", "BRE_555@sj2"}   # and sj2's
+    assert d._nudge_started == {L555: 2}                        # one hop on
+
+
+@pytest.mark.asyncio
+async def test_a_player_packet_in_a_poll_asked_sync_starts_the_chain_afresh(
+        tmp_path, monkeypatch):
+    """PR #129 F2: the watch and a poll at the chain's limit ask for one sync."""
+    d, dirs = _watching(tmp_path)
+    _polls(d, 0.01)
+    _hub_answers(monkeypatch)
+    _sends(d, monkeypatch, {"BRE_555@sj1": {"uploaded": 1}})
+    (dirs["aout"] / "555B0201.001").write_bytes(b"x")
+    d._outbound_ready()
+    d._nudge_started = {L555: 5}       # a poll past the limit asked too
+    d._ask({"BRE_555@sj1", "BRE_555@sj2"})
+    assert await asyncio.wait_for(d._wait(30), timeout=10)
+    await d._run_sync(d._take_asked())
+    assert d._poll_hops == {L555: 0}   # the player's packet is polled for
+    await d._pollers[L555]
+
+
+@pytest.mark.asyncio
 async def test_a_fresh_packet_restarts_a_long_chain(tmp_path, monkeypatch):
     d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
     _polls(d, 0.05)

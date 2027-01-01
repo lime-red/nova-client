@@ -87,6 +87,9 @@ class NovaDaemon:
         # written in one league, or one the hub has for it, syncs that league.
         self._asked_all = False
         self._asked_keys: Set[str] = set()
+        # Copies the outbound watch asked a sync for: a player's packet, which
+        # starts a chain of polls afresh even in a sync a poll also asked for
+        self._watch_keys: Set[str] = set()
         self.sync_trigger = Path(str(config_path) + ".sync")
         self._stuck_trigger: Optional[float] = None  # mtime of one we could not delete
 
@@ -106,6 +109,7 @@ class NovaDaemon:
         self._pollers: Dict[tuple, asyncio.Task] = {}
         self._poll_targets: Dict[tuple, Dict[str, League]] = {}
         self._poll_hops: Dict[tuple, int] = {}
+        self._poll_senders: Dict[tuple, Set[str]] = {}
         self._nudge_started: Dict[tuple, int] = {}
         self._syncing = False
         self._sync_idle = asyncio.Event()  # set while no sync is running
@@ -145,7 +149,8 @@ class NovaDaemon:
         }
 
     def _load_config(self, config_path: str) -> dict:
-        """Load and validate configuration"""
+        """Load and validate configuration. Also what --validate runs, so it
+        refuses whatever the daemon would refuse to start with."""
         if not Path(config_path).exists():
             raise FileNotFoundError(f"Config file not found: {config_path}")
 
@@ -355,6 +360,7 @@ class NovaDaemon:
                 self._ask()
             ready = self._outbound_ready()
             if ready:
+                self._watch_keys |= ready
                 self._ask(ready)
             if self._sync_now.is_set():
                 self._sync_now.clear()
@@ -540,6 +546,7 @@ class NovaDaemon:
             nudged = {lid: hop for lid, hop in self._nudge_started.items() if lid in covered}
             for lid in nudged:
                 del self._nudge_started[lid]
+        watched, self._watch_keys = self._watch_keys, set()
 
         try:
             client = self._client()
@@ -567,7 +574,13 @@ class NovaDaemon:
                 "INFO",
                 f"Sync complete: uploaded={uploaded}, downloaded={downloaded}, errors={errors}"
             )
-            self._nudge(client.metrics.get("leagues", {}), chain=nudged)
+            synced = client.metrics.get("leagues", {})
+            # A league whose player's packet the watch found and this sync sent
+            # starts its chain afresh, whatever poll also asked for the sync
+            for lg in config_leagues(self.config):
+                if lg.key in watched and synced.get(lg.key, {}).get("uploaded"):
+                    nudged.pop((lg.game_type.upper(), lg.number), None)
+            self._nudge(synced, chain=nudged)
 
             # Run maintenance at once for the leagues packets arrived for, of
             # those that want it. Only those: on a board that also plays IB, a
@@ -616,12 +629,14 @@ class NovaDaemon:
             hop = chain.get(league_id, 0)
             if hop > limit:
                 continue  # told once, when the chain reached its limit
+            senders = {key}
             running = self._pollers.get(league_id)
             if running is not None and not running.done():
                 # Still waiting for an earlier packet: the fresher chain counts
                 hop = min(hop, self._poll_hops.get(league_id, hop))
                 copies.update({k: lg for k, lg in self._poll_targets.get(league_id, {}).items()
                                if k in by_key})
+                senders |= self._poll_senders.get(league_id, set())
                 running.cancel()
             self.log("INFO", f"Sent a packet in {sent.game_type} {sent.number}, which another "
                              f"client here also plays: asking the hub for "
@@ -629,6 +644,7 @@ class NovaDaemon:
                              f"{', '.join(f'{p:g}' for p in polls)}s from now")
             self._poll_targets[league_id] = copies
             self._poll_hops[league_id] = hop
+            self._poll_senders[league_id] = senders
             self._pollers[league_id] = asyncio.ensure_future(
                 self._poll_for_local(league_id, list(copies.values()), polls))
 
@@ -677,6 +693,18 @@ class NovaDaemon:
                     self._nudge_started[league_id] = max(
                         hop, self._nudge_started.get(league_id, 0))
                     self._ask(copies)
+                    senders = self._poll_senders.get(league_id, set())
+                    rest = [lg for lg in others if lg.key not in senders]
+                    if set(found) <= senders and rest and i < len(polls) and hop <= limit:
+                        # Only a sender had something (an answer, or another
+                        # packet): the other copies' packet may still be on its
+                        # way, so keep asking for those, a sync from here on
+                        # one further along the chain
+                        others = rest
+                        names = ", ".join(sorted(lg.key for lg in others))
+                        self._poll_hops[league_id] = hop
+                        self._poll_targets[league_id] = {lg.key: lg for lg in others}
+                        continue
                     return
             self.log("INFO", f"No packet for {names} at the hub {polls[-1]:g}s after sending; "
                              f"the next sync fetches it")
@@ -685,6 +713,7 @@ class NovaDaemon:
                 del self._pollers[league_id]
                 self._poll_targets.pop(league_id, None)
                 self._poll_hops.pop(league_id, None)
+                self._poll_senders.pop(league_id, None)
 
     async def _until(self, when: float) -> bool:
         """Sleep until the loop's clock reads `when`. False on shutdown."""
@@ -963,11 +992,8 @@ def main():
     # Validation mode
     if args.validate:
         try:
-            config = toml.load(args.config)
-            if "daemon" not in config:
-                print("ERROR: Missing [daemon] section in config")
-                sys.exit(1)
-
+            # The daemon's own checks ([daemon] settings), then the client's
+            config = NovaDaemon._load_config(None, args.config)  # uses no instance state
             daemon = config["daemon"]
             print(f"Configuration: {args.config}")
             print(f"  sync_interval: {daemon.get('sync_interval', 120)}s")
