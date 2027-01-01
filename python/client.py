@@ -1141,7 +1141,10 @@ class NovaHubClient:
         if configured_name.strip().lower() != account["bbs_name"].strip().lower():
             print()
             print(f"WARNING  {setting} is '{configured_name}', but the hub has '{account['bbs_name']}'.")
-            print("         The nodelists the hub sends use its name; the games expect the two to match.")
+            print("         It's only a label: BRE and FE route by BBS index and FidoNet address, so")
+            print("         packets still go where they should if the index is right. Check each")
+            print("         league's bbs_index against the hub's below. (Immortal Barons compares")
+            print("         the hub's roster with the BoardID in the game's own bbs.cfg instead.)")
 
         print()
         hub_leagues = {league["league_id"]: league for league in account["leagues"]}

@@ -25,9 +25,12 @@
     }
 
     Bbs = @{
-        # Must match the name recorded against your BBS index in the game's
-        # nodes.dat file. -Validate checks this for you, because a mismatch
-        # here produces packets that route to the wrong place.
+        # The name the hub has for your BBS, as in the game's nodes.dat at your
+        # BbsIndex. BRE and FE route by index and FidoNet address, not by name,
+        # so a name that differs is harmless there: -Validate only warns, as a
+        # hint that BbsIndex may point at another board. Immortal Barons does
+        # match names, but its roster against the BoardID in the game's own
+        # bbs.cfg, not against this setting.
         Name = 'My BBS'
     }
 

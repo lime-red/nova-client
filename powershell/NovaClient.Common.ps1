@@ -1734,12 +1734,15 @@ function Compare-NovaLeagues {
     $problems = 0
     Write-Host "The hub knows this BBS as $($Account.bbs_name) ($($Account.client_id))"
 
-    # -ne on strings ignores case, which is what the games do too.
+    # -ne on strings ignores case. A name that differs is only a label (#127).
     $configuredName = [string](Get-NovaSetting $Cfg 'Bbs.Name' '')
     if ($configuredName.Trim() -ne ([string]$Account.bbs_name).Trim()) {
         Write-Host ''
         Write-Host "WARNING  Bbs.Name is '$configuredName', but the hub has '$($Account.bbs_name)'." -ForegroundColor Yellow
-        Write-Host '         The nodelists the hub sends use its name; the games expect the two to match.'
+        Write-Host "         It's only a label: BRE and FE route by BBS index and FidoNet address, so"
+        Write-Host '         packets still go where they should if the index is right. Check each'
+        Write-Host "         league's BbsIndex against the hub's below. (Immortal Barons compares"
+        Write-Host "         the hub's roster with the BoardID in the game's own bbs.cfg instead.)"
     }
     Write-Host ''
 
