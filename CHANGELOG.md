@@ -9,6 +9,13 @@ Python-only release, which is the code that had been running in production.
 
 ### Fixed
 
+- **The local-league nudge stopped after one answer** (Python). When a poll found a packet
+  and that league's sync sent the game's answer, nothing polled for the hub's reply to it,
+  and the polls asked only about the other copies, though the hub answers the sender too.
+  On eqx-hl the reply to sj1 then waited 8 minutes for the regular sync. Polls now cover
+  every copy of the league, and a sync they asked for may poll again up to
+  `[daemon] local_nudge_hops` times in a row (default 4).
+
 - **Advice on a BBS name that differs from the hub's** (Python and PowerShell, #127).
   `--test-connection`, `-TestConnection` and `config.psd1.example` said the games need the
   names to match, or that a mismatch misroutes packets. BRE and FE route by index and

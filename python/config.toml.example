@@ -43,6 +43,9 @@ maintenance_interval = 600        # seconds between scheduled game maintenance r
 # Local leagues: seconds after sending at which to ask the hub for the other
 # copies' packets, syncing at the first ([] turns it off).
 # local_nudge_polls = [5, 10, 20, 40]
+# How many times in a row a sync those polls asked for may poll again when it
+# sends the game's answer (0: never).
+# local_nudge_hops = 4
 maintenance_timeout = 300         # max seconds to wait for game maintenance to complete
 # Run a league's maintenance immediately when packets arrive for it, rather than
 # waiting for the next scheduled run. Only the leagues that received packets

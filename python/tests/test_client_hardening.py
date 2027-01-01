@@ -603,6 +603,20 @@ def test_validator_runs_as_the_readme_says(tmp_path):
     assert "hub.client_id not configured" in result.stdout
 
 
+def test_daemon_validate_refuses_what_the_daemon_would(tmp_path):
+    """PR #129 F3: --validate (the unit's ExecStartPre) runs the daemon's own
+    [daemon] checks, not only the client's."""
+    config = Path(_config(tmp_path, "https://hub.example"))
+    config.write_text(config.read_text() + "\n[daemon]\nsync_interval = 60\n"
+                      "maintenance_interval = 600\nlocal_nudge_hops = 21\n")
+    result = subprocess.run(
+        [sys.executable, "daemon.py", "--config", str(config), "--validate"],
+        cwd=PYTHON_DIR, capture_output=True, text=True,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "local_nudge_hops" in result.stdout
+
+
 def test_a_new_node_without_a_nodes_file_still_validates(tmp_path):
     validator, ok = _validate(tmp_path)
     assert ok, [str(e) for e in validator.errors]
