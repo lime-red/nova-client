@@ -340,13 +340,18 @@ class ClientValidator:
             )
             return
 
-        # Check that the name matches
+        # A name that differs is a warning, not an error (#125): the game goes
+        # by index and address, and the hub sends the file, so refusing to
+        # start would also stop the sync that fetches a corrected one.
         if node.bbs_name.strip().lower() != bbs_name.strip().lower():
-            self.errors.append(
+            self.warnings.append(
                 ValidationError(
                     "NodesFile",
                     f"{league_key}: BBS name mismatch - config has '{bbs_name}' "
-                    f"but {nodes_filename} has '{node.bbs_name}' for index {bbs_index}"
+                    f"but {nodes_filename} has '{node.bbs_name}' for index {bbs_index}. "
+                    f"Either the config's name is out of date, or index {bbs_index} "
+                    f"is another board's",
+                    severity="WARNING"
                 )
             )
 

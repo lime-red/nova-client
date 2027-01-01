@@ -309,11 +309,11 @@ Describe 'Nova Client <_.Name>' -ForEach $Targets {
             $r.Output | Should -Match 'between 1 and 255'
         }
 
-        It 'catches a Bbs.Name that disagrees with nodes.dat' {
+        It 'warns, without failing, about a Bbs.Name that disagrees with nodes.dat (#125)' {
             (Get-Content $Script:Ws.Config -Raw).Replace("Name = 'Test BBS'", "Name = 'Wrong Name'") |
                 Set-Content $Script:Ws.Config
             $r = Invoke-Client -Target $_ -ConfigPath $Script:Ws.Config -ClientArgs @('-Validate')
-            $r.ExitCode | Should -Be 2
+            $r.ExitCode | Should -Be 0
             $r.Output | Should -Match 'does not match'
         }
 

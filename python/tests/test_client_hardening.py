@@ -620,6 +620,20 @@ def test_routing_through_the_hub_passes_and_direct_routing_warns(tmp_path):
     assert any("no HOST line routes for 1, 2" in str(w) for w in validator.warnings)
 
 
+def test_a_bbs_name_unlike_the_nodes_file_warns_but_validates(tmp_path):
+    """#125: the daemon still starts, so its sync can fetch a corrected file."""
+    validator, ok = _validate(tmp_path, NODES.replace("Test BBS", "Other Name"))
+    assert ok, [str(e) for e in validator.errors]
+    assert any("BBS name mismatch" in str(w) and "out of date" in str(w)
+               for w in validator.warnings)
+
+
+def test_a_bbs_index_missing_from_the_nodes_file_is_still_an_error(tmp_path):
+    validator, ok = _validate(tmp_path, NODES.replace("\r\n2\r\nTest BBS", "\r\n3\r\nTest BBS"))
+    assert not ok
+    assert any("not found in" in str(e) for e in validator.errors)
+
+
 def test_validator_refuses_what_client_py_would(tmp_path):
     validator, ok = _validate(tmp_path, NODES, 'maintenance_args = "PLANETARY > NUL"\n')
     assert not ok

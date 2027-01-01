@@ -7,6 +7,14 @@ Python-only release, which is the code that had been running in production.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A BBS name unlike the nodes file stopped the daemon** (Python and PowerShell, #125). The
+  name in the config has to match nothing the game goes by, and the nodes file comes from
+  the hub, so a client renamed on the hub left the board's daemon refusing to start, and
+  so unable to fetch the file that would fix it. It is now a warning. A wrong or missing
+  index is still an error.
+
 ## [0.11.0] — 2027-01-01
 
 A local league's copies now hear from each other within seconds: after one sends a packet,
