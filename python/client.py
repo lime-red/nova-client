@@ -1193,17 +1193,18 @@ class NovaHubClient:
         metrics_file = Path(
             self.config.get("sync", {}).get("metrics_file", "metrics.json")
         )
+        report = dict(self.metrics)
         if self.only is not None:
-            # A sync of some leagues only: keep the others' last figures
+            # A sync of some leagues only: the file keeps the others' last
+            # figures. Only the file: self.metrics stays this run's, which the
+            # daemon acts on.
             try:
                 before = json.loads(metrics_file.read_text()).get("leagues", {})
             except (OSError, ValueError, AttributeError):
                 before = {}
             if isinstance(before, dict):
-                self.metrics["leagues"] = {**{k: v for k, v in before.items()
-                                              if k not in self.metrics["leagues"]},
-                                           **self.metrics["leagues"]}
-        metrics_file.write_text(json.dumps(self.metrics, indent=2))
+                report["leagues"] = {**before, **self.metrics["leagues"]}
+        metrics_file.write_text(json.dumps(report, indent=2))
 
         self.log("INFO", "=== Run Summary ===")
         self.log("INFO", f"Total Uploaded: {self.metrics['total_uploaded']}")

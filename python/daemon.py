@@ -519,8 +519,16 @@ class NovaDaemon:
     async def _sync_locked(self, only: Optional[Set[str]] = None):
         self.log("INFO", "=" * 50)
         self.log("INFO", "Starting sync cycle" + (f" ({', '.join(sorted(only))})" if only else ""))
-        # Leagues a poller started this sync for don't start another from it
-        nudged, self._nudge_started = self._nudge_started, set()
+        # Leagues a poller started this sync for don't start another from it.
+        # Only those this sync covers: a poller may have asked for another
+        # league's sync since this one was asked for.
+        if only is None:
+            nudged, self._nudge_started = self._nudge_started, set()
+        else:
+            covered = {(lg.game_type.upper(), lg.number)
+                       for lg in config_leagues(self.config) if lg.key in only}
+            nudged = self._nudge_started & covered
+            self._nudge_started -= nudged
 
         try:
             client = self._client()
@@ -629,15 +637,14 @@ class NovaDaemon:
                 while i + 1 < len(polls) and start + polls[i + 1] <= loop.time():
                     i += 1
                 at, i = polls[i], i + 1
-                syncs = self.stats["sync_count"]
                 try:
                     found = await NovaHubClient(self.config_path, verbose=self.verbose,
                                                 token_cache=self._token_cache).waiting(others)
                 except Exception as e:  # best effort: the next sync fetches it anyway
                     self.log("WARNING", f"Could not ask the hub for {names}: {e}")
                     continue
-                if self._syncing or self.stats["sync_count"] != syncs:
-                    continue  # a sync ran meanwhile: what this saw may be gone
+                # Asked for even if a sync ran meanwhile: that one may have been
+                # another league's. At worst the league's sync finds nothing.
                 if found:
                     copies = {lg.key for lg in config_leagues(self.config)
                               if lg.enabled and (lg.game_type.upper(), lg.number) == league_id}
@@ -682,6 +689,10 @@ class NovaDaemon:
         the leagues it ran for (only), or every league"""
         try:
             client = self._client()
+            if self.config["daemon"].get("outbound_watch"):
+                # As for any sync: a packet a player's game may still be
+                # writing waits, and the watch sends it once it has settled
+                client.outbound_settle = self.config["daemon"].get("outbound_settle", 3)
             await client.run(locked=True, upload_only=True, only=only)
             uploaded = client.metrics.get("total_uploaded", 0)
             errors = len(client.metrics.get("errors", []))

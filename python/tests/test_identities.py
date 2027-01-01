@@ -495,6 +495,58 @@ async def test_the_nudge_fetches_a_reply_the_hub_publishes_later(
 
 
 @pytest.mark.asyncio
+async def test_a_packet_found_during_another_leagues_sync_is_still_asked_for(
+        tmp_path, monkeypatch):
+    """#123 F9"""
+    d = _quiet_daemon(_shared_config(tmp_path)[0])
+    _polls(d, 0.01)
+    _hub_answers(monkeypatch, ["BRE_666@sj2"])
+    d._nudge({"BRE_666@sj1": {"uploaded": 1}})
+    d._syncing = True                  # 555B's own sync, say, under way
+    d.stats["sync_count"] += 1
+    await d._pollers[("BRE", "666")]
+    assert d._take_asked() == {"BRE_666@sj1", "BRE_666@sj2"}
+
+
+@pytest.mark.asyncio
+async def test_a_league_sync_takes_only_its_own_nudge_marker(tmp_path, monkeypatch):
+    """#123 F10"""
+    d = _quiet_daemon(_shared_config(tmp_path)[0])
+    _polls(d)
+
+    class Quiet:
+        metrics = {"total_uploaded": 0, "total_downloaded": 0, "errors": [], "leagues": {}}
+
+        async def run(self, locked=False, upload_only=False, only=None):
+            return 0
+
+    monkeypatch.setattr(d, "_client", lambda: Quiet())
+    d._nudge_started = {L555, ("BRE", "666")}
+    await d._run_sync({"BRE_555@sj1", "BRE_555@sj2"})
+    assert d._nudge_started == {("BRE", "666")}
+
+
+@pytest.mark.asyncio
+async def test_with_the_watch_the_reply_upload_leaves_a_fresh_packet(tmp_path, monkeypatch):
+    """#123 F1: the pass after maintenance settles packets too."""
+    d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
+    d.config["daemon"].update(outbound_watch=True, outbound_settle=7)
+    seen = []
+
+    class Replies:
+        metrics = {"total_uploaded": 0, "errors": [], "leagues": {}}
+        outbound_settle = None
+
+        async def run(self, locked=False, upload_only=False, only=None):
+            seen.append((self.outbound_settle, upload_only, only))
+            return 0
+
+    monkeypatch.setattr(d, "_client", lambda: Replies())
+    await d._upload_replies(only={"BRE_555@sj1"})
+    assert seen == [(7, True, {"BRE_555@sj1"})]
+
+
+@pytest.mark.asyncio
 async def test_a_failed_poll_is_not_the_end(tmp_path, monkeypatch):
     d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
     _polls(d, 0.01, 0.02)
@@ -567,6 +619,7 @@ async def test_a_league_sync_leaves_the_other_leagues_alone(
     metrics = json.loads((tmp_path / "metrics.json").read_text())
     assert metrics["leagues"]["BRE_555@sj1"]["uploaded"] == 1
     assert metrics["leagues"]["BRE_777"]["uploaded"] == 1  # the last whole sync's figure, kept
+    assert "BRE_777" not in client.metrics["leagues"]      # but not as this run's (#123 F8)
 
 
 @pytest.mark.asyncio
