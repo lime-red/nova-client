@@ -1656,8 +1656,10 @@ function Test-NovaNodesFile {
     }
 
     $nameInFile = $entries[[int]$League.BbsIndex]
+    # A warning, not a problem (nova-client #125): the game goes by index and
+    # address, and a problem stops the sync that would fetch a corrected file.
     if ($BbsName -and $nameInFile -and ($nameInFile.Trim() -ine $BbsName.Trim())) {
-        $null = $Problems.Add("${label}: Bbs.Name '$BbsName' does not match '$nameInFile' at index $($League.BbsIndex) in $($nodesFile.Name)")
+        $null = $Warnings.Add("${label}: Bbs.Name '$BbsName' does not match '$nameInFile' at index $($League.BbsIndex) in $($nodesFile.Name). Either the config's name is out of date, or index $($League.BbsIndex) is another board's")
     }
 }
 
