@@ -7,6 +7,14 @@ Python-only release, which is the code that had been running in production.
 
 ## [Unreleased]
 
+## [0.11.0] — 2027-01-01
+
+A local league's copies now hear from each other within seconds: after one sends a packet,
+the daemon asks the hub until the reply is there and syncs that league at once. An optional
+outbound watch sends a packet as soon as a game writes it. Both work league by league. No
+config change is needed, and the watch is off unless set. Python only (#113). Works
+against any hub 0.10.0 did; the vendored spec is unchanged.
+
 ### Added
 
 - **Outbound watch** (Python, #120). With `[daemon] outbound_watch = true` the daemon syncs
