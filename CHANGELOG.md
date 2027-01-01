@@ -7,6 +7,15 @@ Python-only release, which is the code that had been running in production.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The local-league nudge stopped after one answer** (Python). When a poll found a packet
+  and that league's sync sent the game's answer, nothing polled for the hub's reply to it,
+  and the polls asked only about the other copies, though the hub answers the sender too.
+  On eqx-hl the reply to sj1 then waited 8 minutes for the regular sync. Polls now cover
+  every copy of the league, and a sync they asked for may poll again up to
+  `[daemon] local_nudge_hops` times in a row (default 4).
+
 ## [0.11.1] — 2027-01-01
 
 A BBS name that differs from the game's nodes file no longer stops the daemon from

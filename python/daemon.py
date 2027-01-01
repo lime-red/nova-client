@@ -54,6 +54,7 @@ DEFAULT_RECON_REQUEST_INTERVAL = 1440  # minutes: daily, as eots and Tentacle do
 # whether it has processed it into a packet for another copy here (#120). The
 # hub's game takes a few seconds; longer as a league grows.
 DEFAULT_LOCAL_NUDGE_POLLS = (5, 10, 20, 40)
+DEFAULT_LOCAL_NUDGE_HOPS = 4
 
 
 class NovaDaemon:
@@ -92,15 +93,20 @@ class NovaDaemon:
         # Local leagues (#79, #120): after a sync sends a packet in a league
         # that another of this daemon's clients also plays, ask the hub a few
         # times (local_nudge_polls seconds after) whether it has processed it
-        # into a packet for that client, and sync that league as soon as it
-        # has. One poller per league, (GAME, number) -> task, each with the
-        # copies it waits for, so leagues never wait on or cancel each other.
-        # A league synced because its poller found something doesn't start
-        # another for itself from that sync, or two copies answering each other
-        # would keep the daemon syncing.
+        # into a packet for any copy of that league, the sender's own included,
+        # and sync that league as soon as it has. One poller per league,
+        # (GAME, number) -> task, each with the copies it waits for, so leagues
+        # never wait on or cancel each other.
+        # A sync a poller asked for may start another poller, and so on, but
+        # only local_nudge_hops times in a row: two copies answering each other
+        # would otherwise keep the daemon syncing. _nudge_started holds, per
+        # league, how far along that chain the sync asked for is (1 = asked
+        # for by the poller of an ordinary sync); _poll_hops the same for
+        # the sync whose packet a running poller waits on.
         self._pollers: Dict[tuple, asyncio.Task] = {}
         self._poll_targets: Dict[tuple, Dict[str, League]] = {}
-        self._nudge_started: Set[tuple] = set()
+        self._poll_hops: Dict[tuple, int] = {}
+        self._nudge_started: Dict[tuple, int] = {}
         self._syncing = False
         self._sync_idle = asyncio.Event()  # set while no sync is running
         self._sync_idle.set()
@@ -196,6 +202,10 @@ class NovaDaemon:
                 or polls != sorted(set(polls))):
             raise ValueError("daemon.local_nudge_polls must be a list of seconds, rising, each "
                              f"more than 0 and at most 600 ([] turns the nudge off), got {polls!r}")
+        hops = daemon.setdefault("local_nudge_hops", DEFAULT_LOCAL_NUDGE_HOPS)
+        if isinstance(hops, bool) or not isinstance(hops, int) or not 0 <= hops <= 20:
+            raise ValueError("daemon.local_nudge_hops must be a whole number from 0 to 20, "
+                             f"got {hops!r}")
         watch = daemon.setdefault("outbound_watch", False)
         if not isinstance(watch, bool):
             raise ValueError(f"daemon.outbound_watch must be true or false, got {watch!r}")
@@ -519,16 +529,17 @@ class NovaDaemon:
     async def _sync_locked(self, only: Optional[Set[str]] = None):
         self.log("INFO", "=" * 50)
         self.log("INFO", "Starting sync cycle" + (f" ({', '.join(sorted(only))})" if only else ""))
-        # Leagues a poller started this sync for don't start another from it.
-        # Only those this sync covers: a poller may have asked for another
-        # league's sync since this one was asked for.
+        # How far along a chain of polls this sync is, for the leagues a
+        # poller asked for it. Only those this sync covers: a poller may have
+        # asked for another league's sync since this one was asked for.
         if only is None:
-            nudged, self._nudge_started = self._nudge_started, set()
+            nudged, self._nudge_started = self._nudge_started, {}
         else:
             covered = {(lg.game_type.upper(), lg.number)
                        for lg in config_leagues(self.config) if lg.key in only}
-            nudged = self._nudge_started & covered
-            self._nudge_started -= nudged
+            nudged = {lid: hop for lid, hop in self._nudge_started.items() if lid in covered}
+            for lid in nudged:
+                del self._nudge_started[lid]
 
         try:
             client = self._client()
@@ -556,7 +567,7 @@ class NovaDaemon:
                 "INFO",
                 f"Sync complete: uploaded={uploaded}, downloaded={downloaded}, errors={errors}"
             )
-            self._nudge(client.metrics.get("leagues", {}), skip=nudged)
+            self._nudge(client.metrics.get("leagues", {}), chain=nudged)
 
             # Run maintenance at once for the leagues packets arrived for, of
             # those that want it. Only those: on a board that also plays IB, a
@@ -579,14 +590,16 @@ class NovaDaemon:
             if self.verbose:
                 traceback.print_exc()
 
-    def _nudge(self, synced: dict, skip: Set[tuple] = frozenset()):
+    def _nudge(self, synced: dict, chain: Optional[Dict[tuple, int]] = None):
         """After a packet went out in a league another of this daemon's clients
         also plays, start (or widen) that league's poller. synced is the
-        client's metrics["leagues"]; skip holds leagues this sync was started
-        for by their poller."""
+        client's metrics["leagues"]; chain holds, for leagues a poller asked
+        for this sync, how far along the chain of polls it is."""
         polls = self.config["daemon"].get("local_nudge_polls", DEFAULT_LOCAL_NUDGE_POLLS)
         if not polls:
             return
+        chain = chain or {}
+        limit = self.config["daemon"].get("local_nudge_hops", DEFAULT_LOCAL_NUDGE_HOPS)
         by_key: Dict[str, League] = {
             league.key: league for league in config_leagues(self.config) if league.enabled}
         for key, counts in synced.items():
@@ -594,27 +607,30 @@ class NovaDaemon:
             if not counts.get("uploaded") or sent is None:
                 continue
             league_id = (sent.game_type.upper(), sent.number)
-            if league_id in skip:
-                continue
-            others = {lg.key: lg for lg in by_key.values()
-                      if (lg.game_type.upper(), lg.number) == league_id
-                      and lg.identity != sent.identity}
-            if not others:
-                continue
+            # Every copy, the sender's too: the hub's game answers a packet to
+            # its sender as well as to the others
+            copies = {lg.key: lg for lg in by_key.values()
+                      if (lg.game_type.upper(), lg.number) == league_id}
+            if not any(lg.identity != sent.identity for lg in copies.values()):
+                continue  # no other client here plays it: the regular sync will do
+            hop = chain.get(league_id, 0)
+            if hop > limit:
+                continue  # told once, when the chain reached its limit
             running = self._pollers.get(league_id)
             if running is not None and not running.done():
-                # Still waiting for an earlier packet's copies: those too,
-                # with the new schedule
-                others.update({k: lg for k, lg in self._poll_targets.get(league_id, {}).items()
+                # Still waiting for an earlier packet: the fresher chain counts
+                hop = min(hop, self._poll_hops.get(league_id, hop))
+                copies.update({k: lg for k, lg in self._poll_targets.get(league_id, {}).items()
                                if k in by_key})
                 running.cancel()
             self.log("INFO", f"Sent a packet in {sent.game_type} {sent.number}, which another "
                              f"client here also plays: asking the hub for "
-                             f"{', '.join(sorted(others))} "
+                             f"{', '.join(sorted(copies))} "
                              f"{', '.join(f'{p:g}' for p in polls)}s from now")
-            self._poll_targets[league_id] = others
+            self._poll_targets[league_id] = copies
+            self._poll_hops[league_id] = hop
             self._pollers[league_id] = asyncio.ensure_future(
-                self._poll_for_local(league_id, list(others.values()), polls))
+                self._poll_for_local(league_id, list(copies.values()), polls))
 
     async def _poll_for_local(self, league_id: tuple, others: List[League], polls: List[float]):
         """Ask the hub at each of polls (seconds from now) whether it has a
@@ -648,10 +664,18 @@ class NovaDaemon:
                 if found:
                     copies = {lg.key for lg in config_leagues(self.config)
                               if lg.enabled and (lg.game_type.upper(), lg.number) == league_id}
+                    hop = self._poll_hops.get(league_id, 0) + 1
+                    limit = self.config["daemon"].get("local_nudge_hops",
+                                                      DEFAULT_LOCAL_NUDGE_HOPS)
                     self.log("INFO", f"The hub has a packet for {', '.join(found)} "
                                      f"({at:g}s after sending): syncing "
-                                     f"{', '.join(sorted(copies))} now")
-                    self._nudge_started.add(league_id)
+                                     f"{', '.join(sorted(copies))} now"
+                                     + ("" if hop <= limit else
+                                        f"; the {hop - 1} answers in a row before this one are"
+                                        f" local_nudge_hops' limit, so any packet this sync"
+                                        f" sends waits for the regular sync"))
+                    self._nudge_started[league_id] = max(
+                        hop, self._nudge_started.get(league_id, 0))
                     self._ask(copies)
                     return
             self.log("INFO", f"No packet for {names} at the hub {polls[-1]:g}s after sending; "
@@ -660,6 +684,7 @@ class NovaDaemon:
             if self._pollers.get(league_id) is asyncio.current_task():
                 del self._pollers[league_id]
                 self._poll_targets.pop(league_id, None)
+                self._poll_hops.pop(league_id, None)
 
     async def _until(self, when: float) -> bool:
         """Sleep until the loop's clock reads `when`. False on shutdown."""
@@ -683,7 +708,7 @@ class NovaDaemon:
                 f.cancel()
         return not self._shutdown
 
-    async def _upload_replies(self, nudged: Set[tuple] = frozenset(),
+    async def _upload_replies(self, nudged: Optional[Dict[tuple, int]] = None,
                               only: Optional[Set[str]] = None):
         """Send what maintenance just wrote, rather than at the next sync: from
         the leagues it ran for (only), or every league"""
@@ -695,8 +720,7 @@ class NovaDaemon:
                 client.outbound_settle = self.config["daemon"].get("outbound_settle", 3)
                 # But give what the game just wrote that long first, so its
                 # replies go in this pass: left to the watch, they'd go in an
-                # ordinary sync, and a nudged league would start polling again
-                # (#123 F11)
+                # ordinary sync, which starts a chain of polls afresh (#123 F11)
                 if client.outbound_settle and not await self._until(
                         asyncio.get_running_loop().time() + client.outbound_settle):
                     return
@@ -706,7 +730,7 @@ class NovaDaemon:
             self.stats["packets_uploaded"] += uploaded
             self.stats["errors"] += errors
             self.log("INFO", f"Post-maintenance upload: uploaded={uploaded}, errors={errors}")
-            self._nudge(client.metrics.get("leagues", {}), skip=nudged)
+            self._nudge(client.metrics.get("leagues", {}), chain=nudged)
         except Exception as e:
             self.log("ERROR", f"Post-maintenance upload failed: {e}")
             self.stats["errors"] += 1
