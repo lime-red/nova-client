@@ -7,6 +7,12 @@ Python-only release, which is the code that had been running in production.
 
 ## [Unreleased]
 
+## [0.11.1] — 2027-01-01
+
+A BBS name that differs from the game's nodes file no longer stops the daemon from
+starting. 0.11.0's deploy stopped at eqx-hl on this, and no other board ever ran 0.11.0.
+Works against any hub 0.11.0 did.
+
 ### Fixed
 
 - **A BBS name unlike the nodes file stopped the daemon** (Python and PowerShell, #125). The
