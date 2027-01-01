@@ -92,7 +92,10 @@ class NovaDaemon:
         # other would keep the daemon syncing.
         self._nudged = False
         self._poller: Optional[asyncio.Task] = None
+        self._poll_targets: Dict[str, League] = {}
         self._syncing = False
+        self._sync_idle = asyncio.Event()  # set while no sync is running
+        self._sync_idle.set()
 
         # Outbound watch (#120): a packet the game writes between syncs (a
         # player's message) starts a sync once it has stopped changing for
@@ -452,10 +455,12 @@ class NovaDaemon:
         if not await self._hold_lock():
             return
         self._syncing = True
+        self._sync_idle.clear()
         try:
             await self._sync_locked()
         finally:
             self._syncing = False
+            self._sync_idle.set()
             self._lock.release()
 
     def _client(self) -> NovaHubClient:
@@ -485,6 +490,9 @@ class NovaDaemon:
 
         try:
             client = self._client()
+            if self.config["daemon"].get("outbound_watch"):
+                # Leave a packet a game may still be writing for the watch (#120)
+                client.outbound_settle = self.config["daemon"].get("outbound_settle", 3)
             exit_code = await client.run(locked=True)
 
             self._last_sync = datetime.now()
@@ -503,6 +511,7 @@ class NovaDaemon:
                 "INFO",
                 f"Sync complete: uploaded={uploaded}, downloaded={downloaded}, errors={errors}"
             )
+            self._fetched(client.metrics.get("leagues", {}))
             if not nudged:
                 self._nudge(client.metrics.get("leagues", {}))
 
@@ -553,51 +562,90 @@ class NovaDaemon:
                     others[league.key] = league
         if not others:
             return
+        if self._poller is not None and not self._poller.done():
+            # Still waiting for the copies an earlier packet went to: ask for
+            # them too, with the new schedule
+            others.update({key: league for key, league in self._poll_targets.items()
+                           if key in by_key})
+            self._poller.cancel()
         sent = senders[0]
         self.log("INFO", f"Sent a packet in {sent.game_type} {sent.number}, which another client "
                          f"here also plays: asking the hub for {', '.join(sorted(others))} "
                          f"{', '.join(f'{p:g}' for p in polls)}s from now")
-        if self._poller is not None and not self._poller.done():
-            self._poller.cancel()  # this one asks for the same and more
-        self._poller = asyncio.ensure_future(
-            self._poll_for_local(list(others.values()), polls, self._last_sync))
+        self._poll_targets = others
+        self._poller = asyncio.ensure_future(self._poll_for_local(list(others.values()), polls))
 
-    async def _poll_for_local(self, others: List[League], polls: List[float],
-                              synced_before: Optional[datetime]):
+    def _fetched(self, synced: dict):
+        """A sync that downloaded for a copy the poll waits for has what the
+        poll was waiting for: stop it. synced is the client's metrics["leagues"]."""
+        if self._poller is None or self._poller.done():
+            return
+        if any(synced.get(key, {}).get("downloaded") for key in self._poll_targets):
+            self._poller.cancel()
+            self._poll_targets = {}
+
+    async def _poll_for_local(self, others: List[League], polls: List[float]):
         """Ask the hub at each of polls (seconds from now) whether it has a
-        packet for any of these copies yet, and sync as soon as it has. Stops
-        early if a sync runs meanwhile (the last one is synced_before): that one
-        fetched whatever there was."""
+        packet for any of these copies yet, and sync as soon as it has.
+
+        A poll due while a sync or its maintenance runs waits for it to end,
+        then stands for every poll that came due meanwhile, so a long game run
+        can't use up the schedule without asking. Other syncs don't end the
+        schedule (one that found nothing may have run before the hub had
+        processed the packet); one that downloads for these copies does
+        (_fetched)."""
         loop = asyncio.get_running_loop()
         start = loop.time()
         names = ", ".join(sorted(league.key for league in others))
-        for at in polls:
-            try:
-                await asyncio.wait_for(self._shutdown_event.wait(),
-                                       timeout=max(0.0, start + at - loop.time()))
+        i = 0
+        while i < len(polls):
+            if not await self._until(start + polls[i]) or not await self._idle():
                 return  # shutting down
-            except asyncio.TimeoutError:
-                pass
-            if self._last_sync != synced_before:
-                return
-            if self._syncing:
-                continue  # that sync may fetch it; if not, the check above ends this after
+            # Polls that came due while a sync ran: this one asks for them all
+            while i + 1 < len(polls) and start + polls[i + 1] <= loop.time():
+                i += 1
+            at, i = polls[i], i + 1
+            before = self._last_sync
             try:
                 found = await NovaHubClient(self.config_path, verbose=self.verbose,
                                             token_cache=self._token_cache).waiting(others)
             except Exception as e:  # a poll is best effort: the next sync fetches it anyway
                 self.log("WARNING", f"Could not ask the hub for {names}: {e}")
                 continue
-            if self._last_sync != synced_before:
-                return
+            if self._syncing or self._last_sync != before:
+                continue  # a sync ran meanwhile: what this saw may be gone
             if found:
                 self.log("INFO", f"The hub has a packet for {', '.join(found)} "
                                  f"({at:g}s after sending): syncing now")
+                self._poll_targets = {}
                 self._nudged = True
                 self._sync_now.set()
                 return
+        self._poll_targets = {}
         self.log("INFO", f"No packet for {names} at the hub {polls[-1]:g}s after sending; "
                          f"the next sync fetches it")
+
+    async def _until(self, when: float) -> bool:
+        """Sleep until the loop's clock reads `when`. False on shutdown."""
+        try:
+            await asyncio.wait_for(self._shutdown_event.wait(),
+                                   timeout=max(0.0, when - asyncio.get_running_loop().time()))
+            return False
+        except asyncio.TimeoutError:
+            return not self._shutdown
+
+    async def _idle(self) -> bool:
+        """Wait until no sync is running. False on shutdown."""
+        if self._sync_idle.is_set():
+            return not self._shutdown
+        idle = asyncio.ensure_future(self._sync_idle.wait())
+        shutdown = asyncio.ensure_future(self._shutdown_event.wait())
+        try:
+            await asyncio.wait({idle, shutdown}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for f in (idle, shutdown):
+                f.cancel()
+        return not self._shutdown
 
     async def _upload_replies(self, nudged: bool = False):
         """Send what maintenance just wrote, rather than at the next sync"""

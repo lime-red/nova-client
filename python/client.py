@@ -135,6 +135,10 @@ class NovaHubClient:
         # for metrics.json. None from a one-shot run, which has no maintenance
         # to judge by, so the keys are left out rather than written as 0.
         self.unprocessed = unprocessed
+        # With the daemon's outbound_watch (#120): seconds a packet must have
+        # gone unchanged before it is sent. None sends everything, as after a
+        # game run that has finished.
+        self.outbound_settle: Optional[float] = None
         self.upload_only = False
         self.metrics: Dict[str, Any] = {
             "start_time": datetime.now().isoformat(),
@@ -500,6 +504,18 @@ class NovaHubClient:
             if not file.is_file():
                 continue
             if self.is_packet_file(file.name, game_type, league_number, league_config):
+                if self.outbound_settle is not None:
+                    try:
+                        age = time.time() - file.stat().st_mtime
+                    except OSError:
+                        continue
+                    if age < self.outbound_settle:
+                        # A game may still be writing it: sending and deleting
+                        # it now would lose the rest. The watch syncs again
+                        # once it has settled.
+                        self.log("DEBUG", f"Not sending {file.name} yet: written "
+                                          f"{age:.1f}s ago", league_number)
+                        continue
                 packet_files.append(file)
             elif game_type.upper() == "IB" and file.suffix.lower() == ".brp":
                 # The game names a packet without node numbers until it has a
@@ -1025,14 +1041,15 @@ class NovaHubClient:
         return worst
 
     async def waiting(self, copies: List[League]) -> List[str]:
-        """Which of these copies the hub has an unread packet for. Reads the
-        lists only: nothing is downloaded or marked. For the daemon's local
-        nudge (#120), which asks this a few times after a copy sends a packet
-        rather than syncing before the hub has processed it."""
+        """The first of these copies the hub has an unread packet for, as
+        [key], or []. Reads the lists only: nothing is downloaded or marked.
+        Stops at the first, since the sync that follows visits every copy. For
+        the daemon's local nudge (#120), which asks this a few times after a
+        copy sends a packet rather than syncing before the hub has processed
+        it."""
         timeout = aiohttp.ClientTimeout(
             total=self.config.get("sync", {}).get("timeout_seconds", 120)
         )
-        found = []
         async with aiohttp.ClientSession(
             timeout=timeout, headers={"User-Agent": USER_AGENT}
         ) as session:
@@ -1045,8 +1062,8 @@ class NovaHubClient:
                     continue
                 self._league_key = league.key
                 if await self.list_packets(league.game_type, league.number, unread=True):
-                    found.append(league.key)
-        return found
+                    return [league.key]
+        return []
 
     async def _check_identity(self) -> int:
         hub = self.config["hub"]["url"].rstrip("/")
