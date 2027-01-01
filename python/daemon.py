@@ -693,6 +693,13 @@ class NovaDaemon:
                 # As for any sync: a packet a player's game may still be
                 # writing waits, and the watch sends it once it has settled
                 client.outbound_settle = self.config["daemon"].get("outbound_settle", 3)
+                # But give what the game just wrote that long first, so its
+                # replies go in this pass: left to the watch, they'd go in an
+                # ordinary sync, and a nudged league would start polling again
+                # (#123 F11)
+                if client.outbound_settle and not await self._until(
+                        asyncio.get_running_loop().time() + client.outbound_settle):
+                    return
             await client.run(locked=True, upload_only=True, only=only)
             uploaded = client.metrics.get("total_uploaded", 0)
             errors = len(client.metrics.get("errors", []))

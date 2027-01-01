@@ -542,8 +542,35 @@ async def test_with_the_watch_the_reply_upload_leaves_a_fresh_packet(tmp_path, m
             return 0
 
     monkeypatch.setattr(d, "_client", lambda: Replies())
+    d.config["daemon"]["outbound_settle"] = 0.05
     await d._upload_replies(only={"BRE_555@sj1"})
-    assert seen == [(7, True, {"BRE_555@sj1"})]
+    assert seen == [(0.05, True, {"BRE_555@sj1"})]
+
+
+@pytest.mark.asyncio
+async def test_a_nudged_leagues_fresh_reply_goes_in_the_same_pass(tmp_path, monkeypatch):
+    """#123 F11: with the watch on, maintenance's reply waits out the settle
+    time inside the nudged pass, so it is sent there (where the league starts
+    no poller) rather than by a later ordinary sync that would."""
+    d = _quiet_daemon(_local_config(tmp_path, "http://127.0.0.1:9")[0])
+    d.config["daemon"].update(outbound_watch=True, outbound_settle=0.05)
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    ran_at = []
+
+    class Replies:
+        metrics = {"total_uploaded": 1, "errors": [],
+                   "leagues": {"BRE_555@sj2": {"uploaded": 1}}}
+        outbound_settle = None
+
+        async def run(self, locked=False, upload_only=False, only=None):
+            ran_at.append(loop.time() - start)
+            return 0
+
+    monkeypatch.setattr(d, "_client", lambda: Replies())
+    await d._upload_replies(nudged={L555}, only={"BRE_555@sj2"})
+    assert ran_at and ran_at[0] >= 0.05
+    assert d._pollers == {}
 
 
 @pytest.mark.asyncio
