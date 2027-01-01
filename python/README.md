@@ -105,10 +105,14 @@ game_folder = "/opt/bbs/doors/bre_sj2"
   other is refused, so a typo can't become a league of the default client. No league
   setting is itself a table.
 - Each sync signs in as each client in turn, with a token each, and syncs that client's
-  leagues. A packet one copy sends to another arrives in the same sync when the receiving
-  client comes later; if it came earlier, the daemon syncs once more straight away. A sync
-  started that way never asks for another, so two copies answering each other can't keep it
-  syncing.
+  leagues.
+- **Local nudge** (#120). A packet one copy sends goes to the hub, and the hub's copy of the
+  game turns it into packets for the others, which takes a few seconds. So after a sync sends
+  a packet in a league another client here also plays, the daemon asks the hub whether it has
+  a packet for that client at each of `[daemon] local_nudge_polls` (seconds after sending;
+  default `[5, 10, 20, 40]`), and syncs as soon as it has. It reads the hub's lists only, and
+  stops early if a sync runs meanwhile. `local_nudge_polls = []` turns it off. A sync started
+  this way never asks again, so two copies answering each other can't keep it syncing.
 - Maintenance runs every client's leagues one at a time, as one daemon's always have.
   `maintenance_lock` is only needed between separate daemons.
 - In `metrics.json` and the logs a copy is `BRE_013@sj1` (with `"client": "sj1"`); the

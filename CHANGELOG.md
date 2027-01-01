@@ -7,6 +7,21 @@ Python-only release, which is the code that had been running in production.
 
 ## [Unreleased]
 
+### Added
+
+- **Outbound watch** (Python, #120). With `[daemon] outbound_watch = true` the daemon syncs
+  as soon as a new packet appears in an `outbound_dir`, once it has not changed for
+  `outbound_settle` seconds (default 3), rather than at the next `sync_interval`. A player's
+  message goes to the hub within seconds. Off by default.
+
+### Fixed
+
+- **The local-league nudge came too early** (Python, #120). It synced again less than a
+  second after a copy sent a packet, before the hub's game had turned it into packets for the
+  other copies (about 6 seconds on the dev hub), so it never found them and they waited for
+  the next sync. It now asks the hub at each of `[daemon] local_nudge_polls` (default 5, 10,
+  20 and 40 seconds after sending) and syncs at the first packet for another copy.
+
 ## [0.10.0] — 2026-12-31
 
 One config and one daemon can now run every copy of a local league: `[clients.<name>]`

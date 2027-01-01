@@ -34,6 +34,13 @@ metrics_file = "./metrics.json"
 enabled = true
 sync_interval = 120               # seconds between Nova Hub sync polls
 maintenance_interval = 600        # seconds between scheduled game maintenance runs
+# Sync as soon as a game writes a packet into an outbound_dir (a player's
+# message), once it has not changed for outbound_settle seconds.
+# outbound_watch = true
+# outbound_settle = 3
+# Local leagues: seconds after sending at which to ask the hub for the other
+# copies' packets, syncing at the first ([] turns it off).
+# local_nudge_polls = [5, 10, 20, 40]
 maintenance_timeout = 300         # max seconds to wait for game maintenance to complete
 # Run a league's maintenance immediately when packets arrive for it, rather than
 # waiting for the next scheduled run. Only the leagues that received packets

@@ -25,6 +25,7 @@ Configuration (config.toml):
 
 import argparse
 import asyncio
+import os
 import signal
 import sys
 import time
@@ -36,7 +37,7 @@ from typing import Any, Dict, List, Optional, Set
 import toml
 
 from _version import __version__
-from client import NovaHubClient, unprocessed_packets
+from client import NovaHubClient, is_packet_name, unprocessed_packets
 from identities import League, identities as config_identities, leagues as config_leagues
 from instance_lock import InstanceLock
 from game_runner import DEFAULT_LOG_DAYS, GameRunner, GameRunResult
@@ -49,6 +50,10 @@ LOG_PRUNE_EVERY = 3600  # seconds
 # on a scratch copy of each, 2026-12-11. Immortal Barons has no such command.
 RECON_REQUEST_GAMES = {"BRE", "FE"}
 DEFAULT_RECON_REQUEST_INTERVAL = 1440  # minutes: daily, as eots and Tentacle do
+# Seconds after a copy sends a packet in a local league at which to ask the hub
+# whether it has processed it into a packet for another copy here (#120). The
+# hub's game takes a few seconds; longer as a league grows.
+DEFAULT_LOCAL_NUDGE_POLLS = (5, 10, 20, 40)
 
 
 class NovaDaemon:
@@ -79,12 +84,20 @@ class NovaDaemon:
         self.sync_trigger = Path(str(config_path) + ".sync")
         self._stuck_trigger: Optional[float] = None  # mtime of one we could not delete
 
-        # Local leagues (#79): after a sync sends a packet in a league that
-        # another of this daemon's clients also plays, sync once more at once,
-        # so that client fetches it now rather than a sync_interval later. A
-        # sync started that way never asks again, or two copies answering each
+        # Local leagues (#79, #120): after a sync sends a packet in a league
+        # that another of this daemon's clients also plays, ask the hub a few
+        # times (local_nudge_polls seconds after) whether it has processed it
+        # into a packet for that client, and sync as soon as it has. A sync
+        # started that way never asks again, or two copies answering each
         # other would keep the daemon syncing.
         self._nudged = False
+        self._poller: Optional[asyncio.Task] = None
+        self._syncing = False
+
+        # Outbound watch (#120): a packet the game writes between syncs (a
+        # player's message) starts a sync once it has stopped changing for
+        # outbound_settle seconds. path -> (size, mtime, already synced for).
+        self._outbound_seen: Dict[str, tuple] = {}
 
         # Timing state
         self._last_sync: Optional[datetime] = None
@@ -164,6 +177,20 @@ class NovaDaemon:
         args = daemon.setdefault("recon_request_args", "REQUEST")
         if not isinstance(args, str) or not args.strip():
             raise ValueError(f"daemon.recon_request_args must be a command line, got {args!r}")
+
+        polls = daemon.setdefault("local_nudge_polls", list(DEFAULT_LOCAL_NUDGE_POLLS))
+        if (not isinstance(polls, list)
+                or any(isinstance(p, bool) or not isinstance(p, (int, float)) or not 0 < p <= 600
+                       for p in polls)
+                or polls != sorted(set(polls))):
+            raise ValueError("daemon.local_nudge_polls must be a list of seconds, rising, each "
+                             f"more than 0 and at most 600 ([] turns the nudge off), got {polls!r}")
+        watch = daemon.setdefault("outbound_watch", False)
+        if not isinstance(watch, bool):
+            raise ValueError(f"daemon.outbound_watch must be true or false, got {watch!r}")
+        settle = daemon.setdefault("outbound_settle", 3)
+        if isinstance(settle, bool) or not isinstance(settle, (int, float)) or not 0 <= settle <= 300:
+            raise ValueError(f"daemon.outbound_settle must be seconds from 0 to 300, got {settle!r}")
 
         NovaDaemon._check_league_switches(config)
         return config
@@ -288,6 +315,8 @@ class NovaDaemon:
                 # Brief pause before retrying
                 await asyncio.sleep(5)
 
+        if self._poller is not None and not self._poller.done():
+            self._poller.cancel()
         self.log("INFO", "Daemon shutting down...")
         self._print_stats()
 
@@ -301,7 +330,7 @@ class NovaDaemon:
         deadline = asyncio.get_running_loop().time() + max(0.0, seconds)
         while not self._shutdown:
             # The file first: a signal and a touch during one sync are one ask.
-            file_asked = self._take_trigger()
+            file_asked = self._take_trigger() or self._outbound_ready()
             if self._sync_now.is_set() or file_asked:
                 self._sync_now.clear()
                 return True
@@ -348,6 +377,49 @@ class NovaDaemon:
         self.log("INFO", f"Sync asked for by {self.sync_trigger.name}")
         return True
 
+    def _outbound_ready(self) -> bool:
+        """With outbound_watch on: True once for each packet that has appeared
+        in an outbound folder since the last look, once it has not changed for
+        outbound_settle seconds, so a game still writing it is left alone.
+        Looked at about once a second, between syncs."""
+        daemon = self.config["daemon"]
+        if not daemon.get("outbound_watch"):
+            return False
+        settle = daemon.get("outbound_settle", 3)
+        now = time.time()
+        seen: Dict[str, tuple] = {}
+        ready = []
+        for league in config_leagues(self.config):
+            folder = league.config.get("outbound_dir")
+            if not league.enabled or not isinstance(folder, str):
+                continue
+            try:
+                entries = list(os.scandir(folder))
+            except OSError:
+                continue  # the sync reports a missing folder
+            for entry in entries:
+                try:
+                    if not entry.is_file() or not is_packet_name(entry.name):
+                        continue
+                    st = entry.stat()
+                except OSError:
+                    continue
+                sig = (st.st_size, st.st_mtime)
+                before = self._outbound_seen.get(entry.path)
+                done = before is not None and before[:2] == sig and before[2]
+                settled = before is not None and before[:2] == sig and now - st.st_mtime >= settle
+                if settled and not done:
+                    ready.append(entry.name)
+                    done = True
+                seen[entry.path] = (*sig, done)
+        # Forget what has gone (sent), so a new packet of the same name counts
+        self._outbound_seen = seen
+        if ready:
+            self.log("INFO", f"New outbound packet{'s' if len(ready) > 1 else ''} "
+                             f"{', '.join(sorted(ready))}: syncing now")
+            return True
+        return False
+
     def _ask_sync(self, sig=None):
         """SIGUSR1: sync now, or once more after the sync under way."""
         self.log("INFO", "Received SIGUSR1: syncing now")
@@ -379,9 +451,11 @@ class NovaDaemon:
         """Run a single sync cycle, and any maintenance it triggers"""
         if not await self._hold_lock():
             return
+        self._syncing = True
         try:
             await self._sync_locked()
         finally:
+            self._syncing = False
             self._lock.release()
 
     def _client(self) -> NovaHubClient:
@@ -465,15 +539,65 @@ class NovaDaemon:
             if league.enabled:
                 copies.setdefault((league.game_type.upper(), league.number), set()).add(league.identity)
                 by_key[league.key] = league
-        for key, counts in synced.items():
-            league = by_key.get(key)
-            if (counts.get("uploaded") and league is not None
-                    and len(copies[(league.game_type.upper(), league.number)]) > 1):
-                self.log("INFO", f"Sent a packet in {league.game_type} {league.number}, which "
-                                 f"another client here also plays: syncing again now")
+        polls = self.config["daemon"].get("local_nudge_polls", DEFAULT_LOCAL_NUDGE_POLLS)
+        if not polls:
+            return
+        senders = [by_key[key] for key, counts in synced.items()
+                   if counts.get("uploaded") and key in by_key]
+        # Every other copy of a league a copy here just sent a packet in
+        others = {}
+        for sent in senders:
+            for league in by_key.values():
+                if (league.game_type.upper(), league.number) == (sent.game_type.upper(), sent.number) \
+                        and league.identity != sent.identity:
+                    others[league.key] = league
+        if not others:
+            return
+        sent = senders[0]
+        self.log("INFO", f"Sent a packet in {sent.game_type} {sent.number}, which another client "
+                         f"here also plays: asking the hub for {', '.join(sorted(others))} "
+                         f"{', '.join(f'{p:g}' for p in polls)}s from now")
+        if self._poller is not None and not self._poller.done():
+            self._poller.cancel()  # this one asks for the same and more
+        self._poller = asyncio.ensure_future(
+            self._poll_for_local(list(others.values()), polls, self._last_sync))
+
+    async def _poll_for_local(self, others: List[League], polls: List[float],
+                              synced_before: Optional[datetime]):
+        """Ask the hub at each of polls (seconds from now) whether it has a
+        packet for any of these copies yet, and sync as soon as it has. Stops
+        early if a sync runs meanwhile (the last one is synced_before): that one
+        fetched whatever there was."""
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        names = ", ".join(sorted(league.key for league in others))
+        for at in polls:
+            try:
+                await asyncio.wait_for(self._shutdown_event.wait(),
+                                       timeout=max(0.0, start + at - loop.time()))
+                return  # shutting down
+            except asyncio.TimeoutError:
+                pass
+            if self._last_sync != synced_before:
+                return
+            if self._syncing:
+                continue  # that sync may fetch it; if not, the check above ends this after
+            try:
+                found = await NovaHubClient(self.config_path, verbose=self.verbose,
+                                            token_cache=self._token_cache).waiting(others)
+            except Exception as e:  # a poll is best effort: the next sync fetches it anyway
+                self.log("WARNING", f"Could not ask the hub for {names}: {e}")
+                continue
+            if self._last_sync != synced_before:
+                return
+            if found:
+                self.log("INFO", f"The hub has a packet for {', '.join(found)} "
+                                 f"({at:g}s after sending): syncing now")
                 self._nudged = True
                 self._sync_now.set()
                 return
+        self.log("INFO", f"No packet for {names} at the hub {polls[-1]:g}s after sending; "
+                         f"the next sync fetches it")
 
     async def _upload_replies(self, nudged: bool = False):
         """Send what maintenance just wrote, rather than at the next sync"""

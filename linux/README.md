@@ -110,6 +110,12 @@ A daemon waits `sync_interval` between syncs. Either of these ends the wait and 
   syncs. This works across users (give the other user write access to the directory) and on
   Windows.
 
+- `[daemon] outbound_watch = true` (#120): the daemon looks in every league's `outbound_dir`
+  about once a second while it waits, and syncs when a new packet appears, once the packet
+  hasn't changed for `outbound_settle` seconds (default 3), so a game still writing it is left
+  alone. Each packet starts one sync. Off by default. It sends a player's message within
+  seconds rather than at the next sync, without changing the game's batch file.
+
 One ask is one sync. Asks that arrive during a sync give one more sync after it, never two at
 once. A trigger file the daemon can't delete gives one sync and one warning in the log, and is
 then ignored until it is touched again.

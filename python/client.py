@@ -1024,6 +1024,30 @@ class NovaHubClient:
             worst = max(worst, await self._check_identity())
         return worst
 
+    async def waiting(self, copies: List[League]) -> List[str]:
+        """Which of these copies the hub has an unread packet for. Reads the
+        lists only: nothing is downloaded or marked. For the daemon's local
+        nudge (#120), which asks this a few times after a copy sends a packet
+        rather than syncing before the hub has processed it."""
+        timeout = aiohttp.ClientTimeout(
+            total=self.config.get("sync", {}).get("timeout_seconds", 120)
+        )
+        found = []
+        async with aiohttp.ClientSession(
+            timeout=timeout, headers={"User-Agent": USER_AGENT}
+        ) as session:
+            self.session = session
+            for league in copies:
+                if league.identity not in self.identities:
+                    continue
+                self.use_identity(league.identity)
+                if not self._cached_token() and not await self.get_token():
+                    continue
+                self._league_key = league.key
+                if await self.list_packets(league.game_type, league.number, unread=True):
+                    found.append(league.key)
+        return found
+
     async def _check_identity(self) -> int:
         hub = self.config["hub"]["url"].rstrip("/")
         print(f"Testing the connection to {hub} as {self.credentials.client_id}"
